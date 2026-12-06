@@ -1,5 +1,8 @@
 #include "contour_selector.hpp"
 #include "snake_CPU.hpp"
+#ifndef NO_GPU
+#include "snake_GPU.hpp"
+#endif
 #include "snake_constants.hpp"
 #include <iostream>
 #include <string>
@@ -64,6 +67,7 @@ namespace
 int main(int argc, char **argv)
 {
     std::string imagePath;
+    std::string mode;
     SnakeOptions options;
     // Parse command line arguments
     for (int i = 1; i < argc; ++i)
@@ -71,10 +75,11 @@ int main(int argc, char **argv)
         std::string arg = argv[i];
         double doubleValue = 0.0;
         int intValue = 0;
+
         if (arg == "--help")
         {
             std::cout
-                << "Usage: snake_app [image] [options]\n"
+                << "Usage: snake_app [image] [cpu|gpu] [options]\n"
                 << "  --alpha <value>\n"
                 << "  --beta <value>\n"
                 << "  --gamma <value>\n"
@@ -92,7 +97,6 @@ int main(int argc, char **argv)
             if (!parseOptionDouble(argc, argv, i, "--alpha", doubleValue))
             {
                 return -1;
-            }
             options.alpha = doubleValue;
         }
         else if (arg == "--beta")
@@ -167,9 +171,11 @@ int main(int argc, char **argv)
             }
             options.maxIterations = intValue;
         }
-        else if (arg == "--cpu")
+        else if (arg == "--cpu" || arg == "--gpu" ||
+                 arg == "cpu" || arg == "CPU" ||
+                 arg == "gpu" || arg == "GPU")
         {
-            // CPU is the only available implementation.
+            mode = arg;
         }
         else if (imagePath.empty())
         {
@@ -192,6 +198,14 @@ int main(int argc, char **argv)
         }
     }
     // Validate options
+    if (mode.empty())
+    {
+        std::cout << "Select execution mode (cpu / gpu) [default: gpu]: ";
+        std::getline(std::cin, mode);
+    }
+
+    bool useGPU = (mode != "cpu" && mode != "CPU" && mode != "--cpu");
+
     if (options.windowRadius < SnakeConstants::WINDOW_RADIUS_MIN ||
         options.windowRadius > SnakeConstants::WINDOW_RADIUS_MAX)
     {
@@ -224,14 +238,32 @@ int main(int argc, char **argv)
         std::cout << "Selection canceled.\n";
         return 0;
     }
-    // initialize and run the snake algorithm
-    Snake_CPU snake(
-        options.alpha, options.beta, options.gamma,
-        options.balloonWeight, options.windowRadius,
-        options.resampleInterval, options.resampleSpacing,
-        options.initialResampleSpacing, options.gaussianSigma);
-    snake.initialize(image, initialPoints);
-    snake.run(options.maxIterations);
+    // Run the snake algorithm
+    if (useGPU)
+    {
+#ifndef NO_GPU
+        Snake_GPU snake(
+            options.alpha, options.beta, options.gamma,
+            options.balloonWeight, options.windowRadius,
+            options.resampleInterval, options.resampleSpacing,
+            options.initialResampleSpacing, options.gaussianSigma);
+        snake.initialize(image, initialPoints);
+        snake.run(options.maxIterations);
+#else
+        std::cerr << "Error: This executable was built without CUDA/GPU support.\n";
+        return -1;
+#endif
+    }
+    else
+    {
+        Snake_CPU snake(
+            options.alpha, options.beta, options.gamma,
+            options.balloonWeight, options.windowRadius,
+            options.resampleInterval, options.resampleSpacing,
+            options.initialResampleSpacing, options.gaussianSigma);
+        snake.initialize(image, initialPoints);
+        snake.run(options.maxIterations);
+    }
 
     return 0;
 }

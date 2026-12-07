@@ -1,31 +1,76 @@
 #include "contour_selector.hpp"
 #include <iostream>
+#include "snake_constants.hpp"
+#include <algorithm>
+#include <iomanip>
+#include <sstream>
 //
 ContourSelector::ContourSelector(const std::string& windowName) 
     : m_windowName(windowName) {}
 
 void ContourSelector::redrawCanvas()
 {
-    m_displayImage = m_originalImage.clone();
+    cv::Mat contourImage = m_originalImage.clone();
     // Draw lines between points
     if (m_controlPoints.size() > 1)
     {
         // Draw lines between consecutive points
         for (size_t i = 0; i < m_controlPoints.size() - 1; ++i)
         {
-            cv::line(m_displayImage, m_controlPoints[i], m_controlPoints[i + 1], cv::Scalar(0, 255, 0), 2);
+            cv::line(contourImage, m_controlPoints[i], m_controlPoints[i + 1], cv::Scalar(0, 255, 0), 2);
         }
         // If the contour is closed, draw a line connecting the last point to the first
         if (m_isClosed)
         {
-            cv::line(m_displayImage, m_controlPoints.back(), m_controlPoints.front(), cv::Scalar(0, 255, 0), 2);
+            cv::line(contourImage, m_controlPoints.back(), m_controlPoints.front(), cv::Scalar(0, 255, 0), 2);
         }
     }
     // Draw points
     for (const auto& pt : m_controlPoints)
     {
-        cv::circle(m_displayImage, pt, 4, cv::Scalar(0, 0, 255), -1);
+        cv::circle(contourImage, pt, 4, cv::Scalar(0, 0, 255), -1);
     }
+
+    const int buttonBarHeight = 64;
+    m_displayImage = cv::Mat(
+        contourImage.rows + buttonBarHeight, contourImage.cols,
+        contourImage.type(), cv::Scalar::all(32));
+    contourImage.copyTo(m_displayImage(
+        cv::Rect(0, 0, contourImage.cols, contourImage.rows)));
+    if (m_options)
+    {
+        std::ostringstream settings;
+        settings << std::fixed << std::setprecision(2)
+                 << "Alpha: " << m_options->alpha
+                 << "  Beta: " << m_options->beta
+                 << "  Gamma: " << m_options->gamma
+                 << "  Balloon: " << m_options->balloonWeight
+                 << "  Radius: " << m_options->windowRadius
+                 << "  Iterations: " << m_options->maxIterations;
+        cv::putText(m_displayImage, settings.str(), cv::Point(12, 28),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.6,
+                    cv::Scalar(0, 255, 255), 2);
+    }
+
+    const cv::Scalar buttonColor =
+        m_controlPoints.size() >= SnakeConstants::MIN_CONTOUR_POINTS
+            ? cv::Scalar(50, 120, 50)
+            : cv::Scalar(80, 80, 80);
+    cv::rectangle(m_displayImage,
+                  cv::Point(0, contourImage.rows),
+                  cv::Point(contourImage.cols - 1,
+                            m_displayImage.rows - 1),
+                  buttonColor, cv::FILLED);
+    const std::string runLabel = "Run Snake";
+    int baseline = 0;
+    const cv::Size runText = cv::getTextSize(
+        runLabel, cv::FONT_HERSHEY_SIMPLEX, 0.7, 2, &baseline);
+    cv::putText(m_displayImage, runLabel,
+                cv::Point(std::max(0, (contourImage.cols - runText.width) / 2),
+                          contourImage.rows +
+                              (buttonBarHeight + runText.height) / 2),
+                cv::FONT_HERSHEY_SIMPLEX, 0.7,
+                cv::Scalar(255, 255, 255), 2);
     // Show updated image
     cv::imshow(m_windowName, m_displayImage);
 }
@@ -33,37 +78,120 @@ void ContourSelector::redrawCanvas()
 void ContourSelector::onMouse(int event, int x, int y, int flags, void* userData)
 {
     ContourSelector* self = static_cast<ContourSelector*>(userData);
-    // Handle left-click to add a new point
-    if (event == cv::EVENT_LBUTTONDOWN && !self->m_isClosed)
+    if (event == cv::EVENT_LBUTTONDOWN)
     {
-        self->m_controlPoints.emplace_back(x, y);
-        self->redrawCanvas();
+        if (y >= self->m_originalImage.rows)
+        {
+            self->m_runRequested = true;
+        }
+        else if (!self->m_isClosed && x >= 0 && y >= 0 &&
+                 x < self->m_originalImage.cols)
+        {
+            self->m_controlPoints.emplace_back(x, y);
+            self->redrawCanvas();
+        }
     }
 }
 
-bool ContourSelector::selectPoints(const cv::Mat& image, std::vector<cv::Point>& outPoints)
+bool ContourSelector::selectPoints(const cv::Mat& image,
+                                   std::vector<cv::Point>& outPoints,
+                                   SnakeOptions& options)
 {
     m_originalImage = image.clone();
-    m_controlPoints.clear();
-    m_isClosed = false;
+    m_controlPoints = outPoints;
+    m_isClosed = !m_controlPoints.empty();
+    m_runRequested = false;
+    m_options = &options;
+
+    int alphaPosition = std::clamp(cvRound(options.alpha * 100.0), 0, 1000);
+    int betaPosition = std::clamp(cvRound(options.beta * 100.0), 0, 1000);
+    int gammaPosition = std::clamp(cvRound(options.gamma * 100.0), 0, 1000);
+    int balloonPosition =
+        std::clamp(cvRound(options.balloonWeight * 100.0) + 500, 0, 1000);
+    int radiusPosition = std::clamp(options.windowRadius, 1, 3);
+    int iterationsPosition = std::clamp(options.maxIterations, 1, 20000);
+    int previousAlphaPosition = alphaPosition;
+    int previousBetaPosition = betaPosition;
+    int previousGammaPosition = gammaPosition;
+    int previousBalloonPosition = balloonPosition;
+    int previousRadiusPosition = radiusPosition;
+    int previousIterationsPosition = iterationsPosition;
+
     // Set up OpenCV window and mouse callback
     cv::namedWindow(m_windowName, cv::WINDOW_AUTOSIZE);
+    cv::createTrackbar("Alpha x0.01 (0-10)", m_windowName,
+                       &alphaPosition, 1000);
+    cv::createTrackbar("Beta x0.01 (0-10)", m_windowName,
+                       &betaPosition, 1000);
+    cv::createTrackbar("Gamma x0.01 (0-10)", m_windowName,
+                       &gammaPosition, 1000);
+    cv::createTrackbar("Balloon x0.01 (-5 to 5; offset 500)", m_windowName,
+                       &balloonPosition, 1000);
+    cv::createTrackbar("Window radius (1-3)", m_windowName,
+                       &radiusPosition, 3);
+    cv::createTrackbar("Iterations (1-20000)", m_windowName,
+                       &iterationsPosition, 20000);
     cv::setMouseCallback(m_windowName, onMouse, this);
     redrawCanvas();
     // Display controls
     std::cout << "\n--- Controls ---\n"
               << "Left Click  : Add contour control point\n"
               << "'c' key     : Close the contour loop\n"
-              << "'Enter'     : Confirm points and proceed\n"
+              << "Run Snake button: Start with the selected points and settings\n"
+              << "'Enter'     : Start with the selected points and settings\n"
               << "'Esc'       : Exit\n\n";
 
     while (true)
     {
         int key = cv::waitKey(20);
+        bool optionsChanged = false;
+
+        if (alphaPosition != previousAlphaPosition)
+        {
+            options.alpha = alphaPosition / 100.0;
+            previousAlphaPosition = alphaPosition;
+            optionsChanged = true;
+        }
+        if (betaPosition != previousBetaPosition)
+        {
+            options.beta = betaPosition / 100.0;
+            previousBetaPosition = betaPosition;
+            optionsChanged = true;
+        }
+        if (gammaPosition != previousGammaPosition)
+        {
+            options.gamma = gammaPosition / 100.0;
+            previousGammaPosition = gammaPosition;
+            optionsChanged = true;
+        }
+        if (balloonPosition != previousBalloonPosition)
+        {
+            options.balloonWeight = (balloonPosition - 500) / 100.0;
+            previousBalloonPosition = balloonPosition;
+            optionsChanged = true;
+        }
+        if (radiusPosition != previousRadiusPosition)
+        {
+            radiusPosition = std::max(1, radiusPosition);
+            options.windowRadius = radiusPosition;
+            previousRadiusPosition = radiusPosition;
+            optionsChanged = true;
+        }
+        if (iterationsPosition != previousIterationsPosition)
+        {
+            options.maxIterations = std::max(1, iterationsPosition);
+            previousIterationsPosition = iterationsPosition;
+            optionsChanged = true;
+        }
+        if (optionsChanged)
+        {
+            redrawCanvas();
+        }
 
         if (key == 27)
         { // ESC
             cv::destroyWindow(m_windowName);
+            m_options = nullptr;
             return false;
         } 
         else if (key == 'c' || key == 'C')
@@ -80,8 +208,9 @@ bool ContourSelector::selectPoints(const cv::Mat& image, std::vector<cv::Point>&
                           << " points to close a contour.\n";
             }
         } 
-        else if (key == 13 || key == 10)
+        else if (m_runRequested || key == 13 || key == 10)
         { // ENTER
+            m_runRequested = false;
             if (m_controlPoints.size() < SnakeConstants::MIN_CONTOUR_POINTS)
             {
                 std::cout << "Please select at least "
@@ -94,6 +223,7 @@ bool ContourSelector::selectPoints(const cv::Mat& image, std::vector<cv::Point>&
                 redrawCanvas();
                 outPoints = m_controlPoints;
                 cv::destroyWindow(m_windowName);
+                m_options = nullptr;
                 return true;
             }
         }

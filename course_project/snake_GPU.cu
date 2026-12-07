@@ -1,5 +1,6 @@
 #include "snake_GPU.hpp"
 #include "snake_constants.hpp"
+#include "fft_sharpening.cuh"
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/highgui.hpp>
@@ -19,6 +20,17 @@
 namespace
 {
     using namespace SnakeConstants;
+
+    struct DeviceFloatBuffer
+    {
+        float *data = nullptr;
+
+        ~DeviceFloatBuffer()
+        {
+            if (data)
+                cudaFree(data);
+        }
+    };
 
     // Gaussian kernel weights for separable convolution.
     __constant__ float d_gaussian[GAUSSIAN_SIZE];
@@ -493,6 +505,80 @@ Snake_GPU::Snake_GPU(double alpha, double beta, double gamma,
                  resampleInterval, resampleSpacing,
                  initialResampleSpacing, gaussianSigma) {}
 
+cv::Mat Snake_GPU::sharpenImageFFT(const cv::Mat &image,
+                                   float frequencySigma,
+                                   float sharpenStrength)
+{
+    if (image.empty())
+    {
+        throw std::invalid_argument("FFT sharpening requires a non-empty image.");
+    }
+
+    cv::Mat gray;
+    if (image.channels() == 3)
+    {
+        cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
+    }
+    else if (image.channels() == 4)
+    {
+        cv::cvtColor(image, gray, cv::COLOR_BGRA2GRAY);
+    }
+    else if (image.channels() == 1)
+    {
+        gray = image.clone();
+    }
+    else
+    {
+        throw std::invalid_argument(
+            "FFT sharpening requires an image with 1, 3, or 4 channels.");
+    }
+
+    if (gray.depth() != CV_8U)
+    {
+        gray.convertTo(gray, CV_8U);
+    }
+
+    cv::Mat inputFloat;
+    gray.convertTo(inputFloat, CV_32F);
+    if (!inputFloat.isContinuous())
+    {
+        inputFloat = inputFloat.clone();
+    }
+
+    const int width = inputFloat.cols;
+    const int height = inputFloat.rows;
+    const size_t pixelCount = inputFloat.total();
+    const size_t imageBytes = pixelCount * sizeof(float);
+    DeviceFloatBuffer deviceInput;
+    DeviceFloatBuffer deviceOutput;
+    checkCuda(cudaMalloc(&deviceInput.data, imageBytes),
+              "allocate FFT input");
+    checkCuda(cudaMalloc(&deviceOutput.data, imageBytes),
+              "allocate FFT output");
+    checkCuda(cudaMemcpy(deviceInput.data, inputFloat.ptr<float>(),
+                         imageBytes, cudaMemcpyHostToDevice),
+              "copy FFT input image");
+
+    if (!FFTSharpening::execute(deviceInput.data, deviceOutput.data,
+                                width, height, frequencySigma,
+                                sharpenStrength))
+    {
+        throw std::runtime_error("GPU FFT image sharpening failed.");
+    }
+
+    cv::Mat outputFloat(height, width, CV_32F);
+    checkCuda(cudaMemcpy(outputFloat.ptr<float>(), deviceOutput.data,
+                         imageBytes, cudaMemcpyDeviceToHost),
+              "copy sharpened FFT image");
+
+    cv::Mat sharpened;
+    outputFloat.convertTo(sharpened, CV_8U,
+                          1.0 / static_cast<double>(pixelCount));
+    cv::Mat colorSharpened;
+    cv::cvtColor(sharpened, colorSharpened, cv::COLOR_GRAY2BGR);
+    return colorSharpened;
+}
+
 void Snake_GPU::run(int maxIterations)
 {
     if (!canRun(maxIterations, "Snake_GPU"))
@@ -635,8 +721,9 @@ void Snake_GPU::run(int maxIterations)
 
     // Release GPU buffers used by the active contour evolution.
     checkCuda(cudaFree(d_gradMag), "cudaFree d_gradMag");
-    checkCuda(cudaFree(d_pointsA), "cudaFree d_pointsA");
-    checkCuda(cudaFree(d_pointsB), "cudaFree d_pointsB");
+    // Resampling may replace either allocation; release the current owners.
+    checkCuda(cudaFree(d_pointsIn), "cudaFree d_pointsIn");
+    checkCuda(cudaFree(d_pointsOut), "cudaFree d_pointsOut");
     checkCuda(cudaFree(d_centroid), "cudaFree d_centroid");
     checkCuda(cudaFree(d_lengths), "cudaFree d_lengths");
     checkCuda(cudaFree(d_cumulative), "cudaFree d_cumulative");
@@ -660,7 +747,5 @@ void Snake_GPU::run(int maxIterations)
     std::cout << "GPU total active time: "
               << totalActiveTime << " ms\n";
 
-    std::cout << "Finished Active Contour. Press any key on the image window to exit.\n";
-    cv::waitKey(0);
-    cv::destroyWindow("Active Contour Evolution");
+    std::cout << "Finished Active Contour.\n";
 }

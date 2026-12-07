@@ -1,6 +1,7 @@
 #pragma once
 
 #include <opencv2/opencv.hpp>
+#include "snake_options.hpp"
 #include <vector>
 #include <string>
 const int MIN_POINTS = 3; // Minimum number of points required to form a valid contour
@@ -25,18 +26,21 @@ public:
      * 
      * Controls:
      * - **Left Click**: Add a point
-     * - **Right Click**: Undo click
      * - **'c' / 'C'**: Connect the first and last points
-     * - **Enter**: Confirm points and close the window.
+     * - **Run Snake button**: Confirm points, apply the displayed parameters, and run.
+     * - **Enter**: Keyboard shortcut to run with the selected points and parameters.
      * - **Esc**: Cancel selection and close the window.
      * 
      * @param[in]  image     Source image to display and annotate.
-     * @param[out] outPoints Vector populated with the confirmed (x, y) pixel coordinates.
+     * @param[in,out] outPoints Empty to select a new contour, or the starting
+     *                          contour to reuse for another run.
+     * @param[in,out] options Snake parameters shown and adjustable in the window.
      * 
      * @return true  If user confirmed a valid contour.
      * @return false If user exited via the Escape key.
      */
-    bool selectPoints(const cv::Mat& image, std::vector<cv::Point>& outPoints);
+    bool selectPoints(const cv::Mat& image, std::vector<cv::Point>& outPoints,
+                      SnakeOptions& options);
 
 private:
     std::string m_windowName;              // title of window
@@ -44,6 +48,8 @@ private:
     cv::Mat m_displayImage;                // working image buffer
     std::vector<cv::Point> m_controlPoints;// vector of control points
     bool m_isClosed = false;               // flag indicating whether the contour loop is closed
+    bool m_runRequested = false;
+    SnakeOptions* m_options = nullptr;
 
     /**
      * @brief Render the display with current control points and connecting edges.

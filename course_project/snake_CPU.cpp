@@ -307,7 +307,5 @@ void Snake_CPU::run(int maxIterations) {
     std::cout << "CPU total active time: "
               << setupTime + contourUpdateWallTime << " ms\n";
 
-    std::cout << "Finished Active Contour. Press any key on the image window to exit.\n";
-    cv::waitKey(0);
-    cv::destroyWindow("Active Contour Evolution");
+    std::cout << "Finished Active Contour.\n";
 }

@@ -24,6 +24,8 @@ namespace SnakeConstants
     inline constexpr int WINDOW_RADIUS_MIN = 1;
     inline constexpr int WINDOW_RADIUS_MAX = 3;
     inline constexpr float GAUSSIAN_SIGMA = 1.0f;
+    inline constexpr float DEFAULT_FFT_FREQUENCY_SIGMA = 0.50f;
+    inline constexpr float DEFAULT_FFT_SHARPEN_STRENGTH = 30.50f;
 
     inline constexpr float GEOMETRY_EPSILON = 1e-4f;
     inline constexpr float ENERGY_EPSILON = 1e-6f;

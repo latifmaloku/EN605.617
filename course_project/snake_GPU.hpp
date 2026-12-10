@@ -53,6 +53,16 @@ public:
      * @brief Executes the iterative energy minimization loop to deform the contour toward object boundaries
      * 
      * @param maxIterations Max number of optimization steps before stopping
+     * @param meanMovementThreshold Maximum mean rounded-pixel movement
+     * @param maxMovementThreshold Maximum rounded-pixel movement of any point
+     * @param stableChecksRequired Consecutive stable iterations required
      */
-    void run(int maxIterations = SnakeConstants::DEFAULT_MAX_ITERATIONS) override;
+    void run(
+        int maxIterations = SnakeConstants::DEFAULT_MAX_ITERATIONS,
+        float meanMovementThreshold =
+            SnakeConstants::CONVERGENCE_MEAN_MOVEMENT_THRESHOLD,
+        float maxMovementThreshold =
+            SnakeConstants::CONVERGENCE_MAX_MOVEMENT_THRESHOLD,
+        int stableChecksRequired =
+            SnakeConstants::CONVERGENCE_STABLE_CHECKS) override;
 };

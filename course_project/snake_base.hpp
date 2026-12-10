@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 /**
@@ -71,8 +73,8 @@ public:
     {
         // Store a copy of the image and resample the initial contour points
         m_image = image.clone();
-        m_snakePoints = resampleClosedContour(
-            initialPoints, m_initialResampleSpacing);
+        m_snakePoints = convertToIntegerPoints(resampleClosedContour(
+            convertToFloatPoints(initialPoints), m_initialResampleSpacing));
 
         std::cout << "Snake initialized with " << m_snakePoints.size()
                   << " evenly spaced points.\n";
@@ -82,13 +84,23 @@ public:
      * @brief Executes the contour evolution.
      *
      * @param maxIterations Maximum number of optimization iterations
+     * @param meanMovementThreshold Maximum mean rounded-pixel movement
+     * @param maxMovementThreshold Maximum rounded-pixel movement of any point
+     * @param stableChecksRequired Consecutive stable iterations required
      */
-    virtual void run(int maxIterations = SnakeConstants::DEFAULT_MAX_ITERATIONS) = 0;
+    virtual void run(
+        int maxIterations = SnakeConstants::DEFAULT_MAX_ITERATIONS,
+        float meanMovementThreshold =
+            SnakeConstants::CONVERGENCE_MEAN_MOVEMENT_THRESHOLD,
+        float maxMovementThreshold =
+            SnakeConstants::CONVERGENCE_MAX_MOVEMENT_THRESHOLD,
+        int stableChecksRequired =
+            SnakeConstants::CONVERGENCE_STABLE_CHECKS) = 0;
 
     /**
      * @brief Retrieves the current contour points.
      *
-     * @return Ordered list of contour coordinates
+     * @return contour points as vector
      */
     std::vector<cv::Point> getPoints() const
     {
@@ -97,14 +109,99 @@ public:
 
 protected:
     /**
+     * @brief Converts an image to 8-bit grayscale.
+     *
+     * @param image Input image
+     * @return Grayscale image
+     */
+    static cv::Mat convertToGray8(const cv::Mat &image)
+    {
+        if (image.empty())
+        {
+            throw std::runtime_error("Input image must be non-empty.");
+        }
+
+        cv::Mat gray;
+        if (image.channels() == 3)
+            cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
+        else if (image.channels() == 4)
+            cv::cvtColor(image, gray, cv::COLOR_BGRA2GRAY);
+        else if (image.channels() == 1)
+            gray = image;
+        else
+            throw std::runtime_error(
+                "Input image must have 1, 3, or 4 channels.");
+
+        if (gray.depth() != CV_8U)
+            gray.convertTo(gray, CV_8U);
+        if (!gray.isContinuous())
+            gray = gray.clone();
+        return gray;
+    }
+    /**
+     * @brief Builds a Gaussian kernel for smoothing.
+     * @param sigma Standard deviation of the Gaussian distribution.
+     * @param weights Array to store the computed Gaussian weights.
+     */
+    static void buildGaussianKernel(float sigma, float *weights)
+    {
+        float sum = 0.0f;
+        // Compute the Gaussian weights for the kernel
+        for (int i = -SnakeConstants::GAUSSIAN_RADIUS;
+             i <= SnakeConstants::GAUSSIAN_RADIUS; ++i)
+        {
+            const float value =
+                std::exp(-(static_cast<float>(i * i)) /
+                         (2.0f * sigma * sigma));
+            weights[i + SnakeConstants::GAUSSIAN_RADIUS] = value;
+            sum += value;
+        }
+        for (int i = 0; i < SnakeConstants::GAUSSIAN_SIZE; ++i)
+            weights[i] /= sum;
+    }
+    /**
+     * @brief Converts a vector of integer points to a vector of float points.
+     * @param points Vector of integer points to convert.
+     * @return Vector of float points.
+     */
+    static std::vector<cv::Point2f> convertToFloatPoints(
+        const std::vector<cv::Point> &points)
+    {
+        std::vector<cv::Point2f> converted;
+        converted.reserve(points.size());
+        for (const cv::Point &point : points)
+            converted.emplace_back(static_cast<float>(point.x),
+                                   static_cast<float>(point.y));
+        return converted;
+    }
+
+    /**
+     * @brief Converts a vector of float points to a vector of integer points.
+     * @param points Vector of float points to convert.
+     * @return Vector of integer points.
+     */
+    static std::vector<cv::Point> convertToIntegerPoints(
+        const std::vector<cv::Point2f> &points)
+    {
+        std::vector<cv::Point> converted;
+        converted.reserve(points.size());
+        for (const cv::Point2f &point : points)
+            converted.emplace_back(cvRound(point.x), cvRound(point.y));
+        return converted;
+    }
+
+    /**
      * @brief Checks whether the Snake is ready to run.
      *
      * @param maxIterations Maximum number of optimization iterations
      * @param implementationName Name used in validation error messages
      * @return true if initialization and iteration settings are valid
      */
-    bool canRun(int maxIterations, const char *implementationName) const
+    bool canRun(int maxIterations, const char *implementationName,
+                float meanMovementThreshold, float maxMovementThreshold,
+                int stableChecksRequired) const
     {
+        // Validate that the image and contour points are properly initialized
         if (m_image.empty() ||
             m_snakePoints.size() < SnakeConstants::MIN_CONTOUR_POINTS)
         {
@@ -112,12 +209,33 @@ protected:
                       << " must be initialized with a valid image and >= 3 points.\n";
             return false;
         }
+        // Validate that the image dimensions are within acceptable limits
         if (m_image.cols < 3 || m_image.rows < 3)
         {
             std::cerr << "Error: Image must be at least 3x3 pixels.\n";
             return false;
         }
-        return maxIterations > 0;
+        // Validate that the image dimensions do not exceed the maximum pixel index range
+        if (m_image.cols >
+            std::numeric_limits<int>::max() / m_image.rows)
+        {
+            std::cerr << "Error: Image dimensions exceed the supported pixel index range.\n";
+            return false;
+        }
+        // Validate that the iteration and convergence parameters are positive and finite
+        if (maxIterations <= 0 ||
+            !std::isfinite(meanMovementThreshold) ||
+            meanMovementThreshold < 0.0f ||
+            !std::isfinite(maxMovementThreshold) ||
+            maxMovementThreshold < 0.0f ||
+            stableChecksRequired <= 0)
+        {
+            std::cerr << "Error: " << implementationName
+                      << " requires positive iterations and stable checks, "
+                         "and finite nonnegative movement thresholds.\n";
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -156,98 +274,9 @@ protected:
      */
     void visualizeProgress(const std::vector<cv::Point2f> &points, int iter) const
     {
-        std::vector<cv::Point> integerPoints;
-        integerPoints.reserve(points.size());
-        // Convert floating-point points to integer pixel coordinates for visualization
-        for (const cv::Point2f &point : points)
-        {
-            integerPoints.emplace_back(cvRound(point.x), cvRound(point.y));
-        }
-        visualizeProgress(integerPoints, iter);
+        visualizeProgress(convertToIntegerPoints(points), iter);
     }
 
-    /**
-     * @brief Resamples a closed contour of integer points at equal spacing.
-     *
-     * @param[in] rawPoints Original ordered contour points
-     * @param spacing Requested distance between output points
-     * @return Resampled integer contour points
-     */
-    static std::vector<cv::Point> resampleClosedContour(
-        const std::vector<cv::Point> &rawPoints, float spacing)
-    {
-        // Convert integer points to floating-point for resampling
-        std::vector<cv::Point2f> clean;
-        clean.reserve(rawPoints.size());
-        // Remove duplicate points that are too close together
-        for (const cv::Point &point : rawPoints)
-        {
-            cv::Point2f candidate(static_cast<float>(point.x),
-                                  static_cast<float>(point.y));
-            if (clean.empty() ||
-                cv::norm(candidate - clean.back()) > SnakeConstants::GEOMETRY_EPSILON)
-            {
-                clean.push_back(candidate);
-            }
-        }
-        // If the contour is closed, remove the last point if it's too close to the first
-        if (clean.size() > 1 &&
-            cv::norm(clean.front() - clean.back()) <= SnakeConstants::GEOMETRY_EPSILON)
-        {
-            clean.pop_back();
-        }
-        if (clean.size() < SnakeConstants::MIN_CONTOUR_POINTS)
-        {
-            std::vector<cv::Point> result;
-            for (const cv::Point2f &point : clean)
-            {
-                result.emplace_back(cvRound(point.x), cvRound(point.y));
-            }
-            return result;
-        }
-        // Compute the lengths of each segment and the total perimeter
-        std::vector<float> lengths(clean.size());
-        float perimeter = 0.0f;
-        for (size_t i = 0; i < clean.size(); ++i)
-        {
-            lengths[i] = cv::norm(clean[(i + 1) % clean.size()] - clean[i]);
-            perimeter += lengths[i];
-        }
-        if (perimeter <= SnakeConstants::GEOMETRY_EPSILON)
-        {
-            return {};
-        }
-
-        const int outputCount = std::max(
-            3, static_cast<int>(std::round(perimeter / spacing)));
-        std::vector<cv::Point> output;
-        output.reserve(outputCount);
-
-        size_t segment = 0;
-        float segmentStart = 0.0f;
-        // Generate evenly spaced points along the contour
-        for (int i = 0; i < outputCount; ++i)
-        {
-            const float target = perimeter * static_cast<float>(i) / outputCount;
-            while (segment + 1 < clean.size() &&
-                   segmentStart + lengths[segment] < target)
-            {
-                segmentStart += lengths[segment];
-                ++segment;
-            }
-            // Interpolate between the two points of the current segment
-            const float segmentLength = lengths[segment];
-            const float t = (segmentLength > SnakeConstants::ENERGY_EPSILON)
-                                ? (target - segmentStart) / segmentLength
-                                : 0.0f;
-            const cv::Point2f &a = clean[segment];
-            const cv::Point2f &b = clean[(segment + 1) % clean.size()];
-            output.emplace_back(
-                cvRound(a.x + t * (b.x - a.x)),
-                cvRound(a.y + t * (b.y - a.y)));
-        }
-        return output;
-    }
 
     /**
      * @brief Resamples a closed contour of floating-point points at equal spacing.
@@ -268,7 +297,7 @@ protected:
                 cv::norm(point - clean.back()) > SnakeConstants::GEOMETRY_EPSILON)
             {
                 clean.push_back(point);
-            }
+        }
         }
 
         if (clean.size() > 1 &&
@@ -323,7 +352,7 @@ protected:
         }
         return output;
     }
-
+    // Member variables for contour evolution parameters and state
     double m_alpha;
     double m_beta;
     double m_gamma;

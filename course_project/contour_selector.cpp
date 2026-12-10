@@ -50,6 +50,24 @@ void ContourSelector::redrawCanvas()
         cv::putText(m_displayImage, settings.str(), cv::Point(12, 28),
                     cv::FONT_HERSHEY_SIMPLEX, 0.6,
                     cv::Scalar(0, 255, 255), 2);
+        std::ostringstream spacing;
+        spacing << std::fixed << std::setprecision(1)
+                << "Initial spacing: "
+                << m_options->initialResampleSpacing << " px";
+        cv::putText(m_displayImage, spacing.str(), cv::Point(12, 54),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.6,
+                    cv::Scalar(0, 255, 255), 2);
+        std::ostringstream convergence;
+        convergence << std::fixed << std::setprecision(3)
+                    << "Convergence mean: "
+                    << m_options->convergenceMeanMovementThreshold
+                    << " px, max: "
+                    << m_options->convergenceMaxMovementThreshold
+                    << " px, stable checks: "
+                    << m_options->convergenceStableChecks;
+        cv::putText(m_displayImage, convergence.str(), cv::Point(12, 80),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.6,
+                    cv::Scalar(0, 255, 255), 2);
     }
 
     const cv::Scalar buttonColor =
@@ -110,12 +128,27 @@ bool ContourSelector::selectPoints(const cv::Mat& image,
         std::clamp(cvRound(options.balloonWeight * 100.0) + 500, 0, 1000);
     int radiusPosition = std::clamp(options.windowRadius, 1, 3);
     int iterationsPosition = std::clamp(options.maxIterations, 1, 20000);
+    const float sliderInitialSpacing =
+        std::clamp(options.initialResampleSpacing, 0.1f, 50.0f);
+    int initialSpacingTenths = cvRound(sliderInitialSpacing * 10.0f);
+    int meanMovementPosition =
+        std::clamp(cvRound(options.convergenceMeanMovementThreshold * 1000.0f),
+                   0, 1000);
+    int maxMovementTenths =
+        std::clamp(cvRound(options.convergenceMaxMovementThreshold * 10.0f),
+                   0, 50);
+    int stableChecksPosition =
+        std::clamp(options.convergenceStableChecks, 1, 50);
     int previousAlphaPosition = alphaPosition;
     int previousBetaPosition = betaPosition;
     int previousGammaPosition = gammaPosition;
     int previousBalloonPosition = balloonPosition;
     int previousRadiusPosition = radiusPosition;
     int previousIterationsPosition = iterationsPosition;
+    int previousInitialSpacingTenths = initialSpacingTenths;
+    int previousMeanMovementPosition = meanMovementPosition;
+    int previousMaxMovementTenths = maxMovementTenths;
+    int previousStableChecksPosition = stableChecksPosition;
 
     // Set up OpenCV window and mouse callback
     cv::namedWindow(m_windowName, cv::WINDOW_AUTOSIZE);
@@ -131,6 +164,14 @@ bool ContourSelector::selectPoints(const cv::Mat& image,
                        &radiusPosition, 3);
     cv::createTrackbar("Iterations (1-20000)", m_windowName,
                        &iterationsPosition, 20000);
+    cv::createTrackbar("Initial spacing x0.1 (0.1-50 px)", m_windowName,
+                       &initialSpacingTenths, 500);
+    cv::createTrackbar("Mean move x0.001 (0-1 px)", m_windowName,
+                       &meanMovementPosition, 1000);
+    cv::createTrackbar("Max move x0.1 (0-5 px)", m_windowName,
+                       &maxMovementTenths, 50);
+    cv::createTrackbar("Stable checks (1-50)", m_windowName,
+                       &stableChecksPosition, 50);
     cv::setMouseCallback(m_windowName, onMouse, this);
     redrawCanvas();
     // Display controls
@@ -181,6 +222,35 @@ bool ContourSelector::selectPoints(const cv::Mat& image,
         {
             options.maxIterations = std::max(1, iterationsPosition);
             previousIterationsPosition = iterationsPosition;
+            optionsChanged = true;
+        }
+        if (initialSpacingTenths != previousInitialSpacingTenths)
+        {
+            initialSpacingTenths = std::max(1, initialSpacingTenths);
+            options.initialResampleSpacing =
+                initialSpacingTenths / 10.0f;
+            previousInitialSpacingTenths = initialSpacingTenths;
+            optionsChanged = true;
+        }
+        if (meanMovementPosition != previousMeanMovementPosition)
+        {
+            options.convergenceMeanMovementThreshold =
+                meanMovementPosition / 1000.0f;
+            previousMeanMovementPosition = meanMovementPosition;
+            optionsChanged = true;
+        }
+        if (maxMovementTenths != previousMaxMovementTenths)
+        {
+            options.convergenceMaxMovementThreshold =
+                maxMovementTenths / 10.0f;
+            previousMaxMovementTenths = maxMovementTenths;
+            optionsChanged = true;
+        }
+        if (stableChecksPosition != previousStableChecksPosition)
+        {
+            stableChecksPosition = std::max(1, stableChecksPosition);
+            options.convergenceStableChecks = stableChecksPosition;
+            previousStableChecksPosition = stableChecksPosition;
             optionsChanged = true;
         }
         if (optionsChanged)

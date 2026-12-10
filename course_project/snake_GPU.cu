@@ -5,11 +5,9 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/highgui.hpp>
 #include <cuda_runtime.h>
-#include <thrust/device_ptr.h>
-#include <thrust/scan.h>
-#include <thrust/reduce.h>
-#include <thrust/functional.h>
 #include <chrono>
+#include <cfloat>
+#include <iomanip>
 #include <iostream>
 #include <vector>
 #include <cmath>
@@ -20,6 +18,21 @@
 namespace
 {
     using namespace SnakeConstants;
+    constexpr int IMAGE_TILE_DIM = 16;
+    constexpr int REDUCTION_BLOCK_SIZE = 256;
+    constexpr int MAX_GRADIENT_REDUCTION_BLOCKS = 1024;
+    constexpr int MAX_MOVEMENT_REDUCTION_BLOCKS = 1024;
+    constexpr int MULTI_BLOCK_MOVEMENT_THRESHOLD = 4096;
+    constexpr int CONVERGENCE_POLL_INTERVAL = 16;
+
+    struct MovementConvergenceState
+    {
+        float meanMovement;
+        float maxMovement;
+        int stableChecks;
+        int converged;
+        int convergenceIteration;
+    };
 
     struct DeviceFloatBuffer
     {
@@ -45,62 +58,6 @@ namespace
         }
     }
 
-    // Removes consecutive duplicates and resamples the closed contour at equal distances along its perimeter.
-    std::vector<cv::Point2f> resampleClosedContour(
-        const std::vector<cv::Point> &rawPoints, float spacing)
-    {
-        std::vector<cv::Point2f> clean;
-        clean.reserve(rawPoints.size());
-
-        for (const cv::Point &p : rawPoints)
-        {
-            cv::Point2f q(static_cast<float>(p.x), static_cast<float>(p.y));
-            if (clean.empty() || cv::norm(q - clean.back()) > GEOMETRY_EPSILON)
-                clean.push_back(q);
-        }
-
-        if (clean.size() > 1 && cv::norm(clean.front() - clean.back()) <= GEOMETRY_EPSILON)
-            clean.pop_back();
-        if (clean.size() < 3)
-            return clean;
-
-        std::vector<float> lengths(clean.size());
-        float perimeter = 0.0f;
-        for (size_t i = 0; i < clean.size(); ++i)
-        {
-            lengths[i] = cv::norm(clean[(i + 1) % clean.size()] - clean[i]);
-            perimeter += lengths[i];
-        }
-        if (perimeter <= GEOMETRY_EPSILON)
-            return clean;
-
-        const int outputCount = std::max(3, static_cast<int>(std::round(perimeter / spacing)));
-        std::vector<cv::Point2f> output;
-        output.reserve(outputCount);
-
-        size_t segment = 0;
-        float segmentStart = 0.0f;
-        for (int i = 0; i < outputCount; ++i)
-        {
-            const float target = perimeter * static_cast<float>(i) / outputCount;
-            while (segment + 1 < clean.size() &&
-                   segmentStart + lengths[segment] < target)
-            {
-                segmentStart += lengths[segment];
-                ++segment;
-            }
-
-            const float length = lengths[segment];
-            const float t = (length > ENERGY_EPSILON)
-                                ? (target - segmentStart) / length
-                                : 0.0f;
-            const cv::Point2f &a = clean[segment];
-            const cv::Point2f &b = clean[(segment + 1) % clean.size()];
-            output.emplace_back(a.x + t * (b.x - a.x),
-                                a.y + t * (b.y - a.y));
-        }
-        return output;
-    }
     // Clamps a value to the range [low, high] on the device.
     __device__ inline int clampDevice(int value, int low, int high)
     {
@@ -111,16 +68,30 @@ namespace
     __global__ void gaussianHorizontalKernel(const unsigned char *src,
                                              float *dst, int cols, int rows)
     {
+        __shared__ unsigned char tile
+            [IMAGE_TILE_DIM][IMAGE_TILE_DIM + 2 * GAUSSIAN_RADIUS];
         const int x = blockIdx.x * blockDim.x + threadIdx.x;
         const int y = blockIdx.y * blockDim.y + threadIdx.y;
+        const int tileStartX = blockIdx.x * blockDim.x;
+
+        for (int tileX = threadIdx.x;
+             tileX < blockDim.x + 2 * GAUSSIAN_RADIUS;
+             tileX += blockDim.x)
+        {
+            const int sourceX = clampDevice(
+                tileStartX + tileX - GAUSSIAN_RADIUS, 0, cols - 1);
+            tile[threadIdx.y][tileX] =
+                y < rows ? src[y * cols + sourceX] : 0;
+        }
+        __syncthreads();
         if (x >= cols || y >= rows)
             return;
 
         float sum = 0.0f;
         for (int k = -GAUSSIAN_RADIUS; k <= GAUSSIAN_RADIUS; ++k)
         {
-            const int sx = clampDevice(x + k, 0, cols - 1);
-            sum += d_gaussian[k + GAUSSIAN_RADIUS] * src[y * cols + sx];
+            sum += d_gaussian[k + GAUSSIAN_RADIUS] *
+                   tile[threadIdx.y][threadIdx.x + k + GAUSSIAN_RADIUS];
         }
         dst[y * cols + x] = sum;
     }
@@ -129,16 +100,30 @@ namespace
     __global__ void gaussianVerticalKernel(const float *src,
                                            float *dst, int cols, int rows)
     {
+        __shared__ float tile
+            [IMAGE_TILE_DIM + 2 * GAUSSIAN_RADIUS][IMAGE_TILE_DIM];
         const int x = blockIdx.x * blockDim.x + threadIdx.x;
         const int y = blockIdx.y * blockDim.y + threadIdx.y;
+        const int tileStartY = blockIdx.y * blockDim.y;
+
+        for (int tileY = threadIdx.y;
+             tileY < blockDim.y + 2 * GAUSSIAN_RADIUS;
+             tileY += blockDim.y)
+        {
+            const int sourceY = clampDevice(
+                tileStartY + tileY - GAUSSIAN_RADIUS, 0, rows - 1);
+            tile[tileY][threadIdx.x] =
+                x < cols ? src[sourceY * cols + x] : 0.0f;
+        }
+        __syncthreads();
         if (x >= cols || y >= rows)
             return;
 
         float sum = 0.0f;
         for (int k = -GAUSSIAN_RADIUS; k <= GAUSSIAN_RADIUS; ++k)
         {
-            const int sy = clampDevice(y + k, 0, rows - 1);
-            sum += d_gaussian[k + GAUSSIAN_RADIUS] * src[sy * cols + x];
+            sum += d_gaussian[k + GAUSSIAN_RADIUS] *
+                   tile[threadIdx.y + k + GAUSSIAN_RADIUS][threadIdx.x];
         }
         dst[y * cols + x] = sum;
     }
@@ -147,94 +132,146 @@ namespace
     __global__ void sobelMagnitudeKernel(const float *blurred, float *magnitude,
                                          int cols, int rows)
     {
+        __shared__ float tile[IMAGE_TILE_DIM + 2][IMAGE_TILE_DIM + 2];
         const int x = blockIdx.x * blockDim.x + threadIdx.x;
         const int y = blockIdx.y * blockDim.y + threadIdx.y;
+        const int tileThread = threadIdx.y * blockDim.x + threadIdx.x;
+        const int tileElements = (blockDim.x + 2) * (blockDim.y + 2);
+        for (int index = tileThread; index < tileElements;
+             index += blockDim.x * blockDim.y)
+        {
+            const int tileX = index % (blockDim.x + 2);
+            const int tileY = index / (blockDim.x + 2);
+            const int sourceX = clampDevice(
+                blockIdx.x * blockDim.x + tileX - 1, 0, cols - 1);
+            const int sourceY = clampDevice(
+                blockIdx.y * blockDim.y + tileY - 1, 0, rows - 1);
+            tile[tileY][tileX] = blurred[sourceY * cols + sourceX];
+        }
+        __syncthreads();
         if (x >= cols || y >= rows)
             return;
 
-        const int xm = clampDevice(x - 1, 0, cols - 1);
-        const int xp = clampDevice(x + 1, 0, cols - 1);
-        const int ym = clampDevice(y - 1, 0, rows - 1);
-        const int yp = clampDevice(y + 1, 0, rows - 1);
-
-        const float a = blurred[ym * cols + xm];
-        const float b = blurred[ym * cols + x];
-        const float c = blurred[ym * cols + xp];
-        const float d = blurred[y * cols + xm];
-        const float f = blurred[y * cols + xp];
-        const float g = blurred[yp * cols + xm];
-        const float h = blurred[yp * cols + x];
-        const float j = blurred[yp * cols + xp];
+        const int tileX = threadIdx.x + 1;
+        const int tileY = threadIdx.y + 1;
+        const float a = tile[tileY - 1][tileX - 1];
+        const float b = tile[tileY - 1][tileX];
+        const float c = tile[tileY - 1][tileX + 1];
+        const float d = tile[tileY][tileX - 1];
+        const float f = tile[tileY][tileX + 1];
+        const float g = tile[tileY + 1][tileX - 1];
+        const float h = tile[tileY + 1][tileX];
+        const float j = tile[tileY + 1][tileX + 1];
 
         const float gx = -a + c - 2.0f * d + 2.0f * f - g + j;
         const float gy = -a - 2.0f * b - c + g + 2.0f * h + j;
         magnitude[y * cols + x] = hypotf(gx, gy);
     }
 
-    // Normalizes the gradient magnitude to the range [0, 1].
-    __global__ void normalizeGradientKernel(float *gradient, int count, float maxValue)
+    __global__ void reduceGradientMaxKernel(const float *gradient,
+                                            float *partialMax, int count)
     {
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx < count)
-            gradient[idx] = (maxValue > ENERGY_EPSILON) ? gradient[idx] / maxValue : 0.0f;
+        __shared__ float blockMax[REDUCTION_BLOCK_SIZE];
+        const int tid = threadIdx.x;
+        float maxValue = 0.0f;
+        for (int i = blockIdx.x * blockDim.x + tid; i < count;
+             i += gridDim.x * blockDim.x)
+        {
+            maxValue = fmaxf(maxValue, gradient[i]);
+        }
+        blockMax[tid] = maxValue;
+        __syncthreads();
+
+        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1)
+        {
+            if (tid < stride)
+                blockMax[tid] = fmaxf(blockMax[tid], blockMax[tid + stride]);
+            __syncthreads();
+        }
+        if (tid == 0)
+            partialMax[blockIdx.x] = blockMax[0];
     }
 
-    // Creates and normalizes a separable Gaussian kernel.
-    void buildGaussianKernel(float sigma, float *weights)
+    __global__ void reducePartialMaxKernel(const float *partialMax,
+                                           int partialCount, float *maxValue)
     {
-        float sum = 0.0f;
-        for (int i = -GAUSSIAN_RADIUS; i <= GAUSSIAN_RADIUS; ++i)
+        __shared__ float blockMax[REDUCTION_BLOCK_SIZE];
+        const int tid = threadIdx.x;
+        float localMax = 0.0f;
+        for (int i = tid; i < partialCount; i += blockDim.x)
+            localMax = fmaxf(localMax, partialMax[i]);
+        blockMax[tid] = localMax;
+        __syncthreads();
+
+        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1)
         {
-            const float value = std::exp(-(i * i) / (2.0f * sigma * sigma));
-            weights[i + GAUSSIAN_RADIUS] = value;
-            sum += value;
+            if (tid < stride)
+                blockMax[tid] = fmaxf(blockMax[tid], blockMax[tid + stride]);
+            __syncthreads();
         }
-        for (int i = 0; i < GAUSSIAN_SIZE; ++i)
-            weights[i] /= sum;
+        if (tid == 0)
+            *maxValue = blockMax[0];
+    }
+
+    // Normalizes the gradient magnitude to the range [0, 1].
+    __global__ void normalizeGradientKernel(float *gradient, int count,
+                                            const float *maxValue)
+    {
+        __shared__ float blockMaximum;
+        if (threadIdx.x == 0)
+            blockMaximum = *maxValue;
+        __syncthreads();
+
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx < count)
+        {
+            gradient[idx] = (blockMaximum > ENERGY_EPSILON)
+                                ? gradient[idx] / blockMaximum
+                                : 0.0f;
+        }
     }
 
     // Computes the gradient magnitude of the input image on the GPU.
-    float *computeGradientMagnitudeGPU(const cv::Mat &image, float gaussianSigma)
+    float *computeGradientMagnitudeGPU(const cv::Mat &gray,
+                                       const float *weights)
     {
-        cv::Mat gray;
-        if (image.channels() == 3)
-            cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
-        else if (image.channels() == 4)
-            cv::cvtColor(image, gray, cv::COLOR_BGRA2GRAY);
-        else if (image.channels() == 1)
-            gray = image.clone();
-        else
-            throw std::runtime_error("Input image must have 1, 3, or 4 channels.");
-
-        if (gray.depth() != CV_8U)
-            gray.convertTo(gray, CV_8U);
-        if (!gray.isContinuous())
-            gray = gray.clone();
-
         const int cols = gray.cols;
         const int rows = gray.rows;
         const int count = cols * rows;
         const size_t imageBytes = static_cast<size_t>(count) * sizeof(unsigned char);
         const size_t floatBytes = static_cast<size_t>(count) * sizeof(float);
 
-        unsigned char *d_gray = nullptr;
-        float *d_blurTemp = nullptr;
-        float *d_blurred = nullptr;
+        unsigned char *d_workspace = nullptr;
         float *d_gradient = nullptr;
 
-        checkCuda(cudaMalloc(&d_gray, imageBytes), "cudaMalloc d_gray");
-        checkCuda(cudaMalloc(&d_blurTemp, floatBytes), "cudaMalloc d_blurTemp");
-        checkCuda(cudaMalloc(&d_blurred, floatBytes), "cudaMalloc d_blurred");
+        const size_t floatOffset =
+            ((imageBytes + alignof(float) - 1) / alignof(float)) *
+            alignof(float);
+        const int partialCount = std::min(
+            (count - 1) / REDUCTION_BLOCK_SIZE + 1,
+            MAX_GRADIENT_REDUCTION_BLOCKS);
+        const size_t workspaceBytes =
+            floatOffset +
+            (2 * static_cast<size_t>(count) + partialCount + 1) *
+                sizeof(float);
+        unsigned char *d_gray = nullptr;
+        checkCuda(cudaMalloc(&d_workspace, workspaceBytes),
+                  "cudaMalloc gradient workspace");
+        d_gray = d_workspace;
+        float *d_blurTemp =
+            reinterpret_cast<float *>(d_workspace + floatOffset);
+        float *d_blurred = d_blurTemp + count;
+        float *d_partialMax = d_blurred + count;
+        float *d_maxValue = d_partialMax + partialCount;
         checkCuda(cudaMalloc(&d_gradient, floatBytes), "cudaMalloc d_gradient");
         checkCuda(cudaMemcpy(d_gray, gray.data, imageBytes, cudaMemcpyHostToDevice),
                   "copy grayscale image to GPU");
 
-        float weights[GAUSSIAN_SIZE];
-        buildGaussianKernel(gaussianSigma, weights);
-        checkCuda(cudaMemcpyToSymbol(d_gaussian, weights, sizeof(weights)),
+        checkCuda(cudaMemcpyToSymbol(d_gaussian, weights,
+                                     GAUSSIAN_SIZE * sizeof(float)),
                   "copy Gaussian weights");
 
-        const dim3 block(16, 16);
+        const dim3 block(IMAGE_TILE_DIM, IMAGE_TILE_DIM);
         const dim3 grid((cols + block.x - 1) / block.x,
                         (rows + block.y - 1) / block.y);
         gaussianHorizontalKernel<<<grid, block>>>(d_gray, d_blurTemp, cols, rows);
@@ -244,257 +281,482 @@ namespace
         sobelMagnitudeKernel<<<grid, block>>>(d_blurred, d_gradient, cols, rows);
         checkCuda(cudaGetLastError(), "sobelMagnitudeKernel launch");
 
-        thrust::device_ptr<float> gradientBegin(d_gradient);
-        const float maxValue = thrust::reduce(gradientBegin, gradientBegin + count,
-                                              0.0f, thrust::maximum<float>());
-        normalizeGradientKernel<<<(count + 255) / 256, 256>>>(d_gradient, count, maxValue);
+        reduceGradientMaxKernel<<<partialCount, REDUCTION_BLOCK_SIZE>>>(
+            d_gradient, d_partialMax, count);
+        checkCuda(cudaGetLastError(), "reduceGradientMaxKernel launch");
+        reducePartialMaxKernel<<<1, REDUCTION_BLOCK_SIZE>>>(
+            d_partialMax, partialCount, d_maxValue);
+        checkCuda(cudaGetLastError(), "reducePartialMaxKernel launch");
+        normalizeGradientKernel<<<(count - 1) / REDUCTION_BLOCK_SIZE + 1,
+                                  REDUCTION_BLOCK_SIZE>>>(
+            d_gradient, count, d_maxValue);
         checkCuda(cudaGetLastError(), "normalizeGradientKernel launch");
 
-        checkCuda(cudaFree(d_gray), "cudaFree d_gray");
-        checkCuda(cudaFree(d_blurTemp), "cudaFree d_blurTemp");
-        checkCuda(cudaFree(d_blurred), "cudaFree d_blurred");
+        checkCuda(cudaFree(d_workspace), "cudaFree gradient workspace");
         return d_gradient;
     }
 
-    // Computes the centroid of the current contour for balloon force direction.
-    __global__ void computeCentroidKernel(const float2 *points, int n, float2 *centroid)
+    __device__ inline void updateConvergenceState(
+        MovementConvergenceState *state, float movementSum,
+        float movementMax, int count, float meanThreshold,
+        float maxThreshold, int stableChecksRequired, int resampled,
+        int iteration)
     {
-        if (blockIdx.x == 0 && threadIdx.x == 0)
+        state->meanMovement = movementSum / count;
+        state->maxMovement = movementMax;
+        if (resampled)
+            state->stableChecks = 0;
+
+        const bool movementStable =
+            state->meanMovement <= meanThreshold &&
+            state->maxMovement <= maxThreshold;
+        state->stableChecks =
+            movementStable ? state->stableChecks + 1 : 0;
+        if (state->stableChecks >= stableChecksRequired)
         {
-            float x = 0.0f;
-            float y = 0.0f;
-            for (int i = 0; i < n; ++i)
-            {
-                x += points[i].x;
-                y += points[i].y;
-            }
-            centroid->x = x / n;
-            centroid->y = y / n;
+            state->converged = 1;
+            state->convergenceIteration = iteration;
         }
     }
 
-    // Evaluates the local candidate energies and updates each contour point.
-    __global__ void updateSnakeKernel(const float2 *pointsIn, float2 *pointsOut,
-                                      const float *gradMag, const float2 *centroid,
-                                      int n, int cols, int rows,
-                                      float alpha, float beta, float gamma,
-                                      float balloonWeight, int windowRadius,
-                                      int windowSize, int *pointsMoved)
+    // Computes the centroid using one cooperative block.
+    __global__ void computeCentroidKernel(
+        const float2 *points, int n, float2 *centroid,
+        const MovementConvergenceState *convergenceState)
+    {
+        if (convergenceState->converged)
+            return;
+
+        __shared__ float warpSumX[8];
+        __shared__ float warpSumY[8];
+
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const unsigned int mask = __activemask();
+        float sumX = 0.0f;
+        float sumY = 0.0f;
+        for (int i = tid; i < n; i += blockDim.x)
+        {
+            sumX += points[i].x;
+            sumY += points[i].y;
+        }
+
+        for (int offset = 16; offset > 0; offset >>= 1)
+        {
+            sumX += __shfl_down_sync(mask, sumX, offset);
+            sumY += __shfl_down_sync(mask, sumY, offset);
+        }
+        if (lane == 0)
+        {
+            warpSumX[warp] = sumX;
+            warpSumY[warp] = sumY;
+        }
+        __syncthreads();
+
+        if (warp == 0)
+        {
+            sumX = lane < 8 ? warpSumX[lane] : 0.0f;
+            sumY = lane < 8 ? warpSumY[lane] : 0.0f;
+            for (int offset = 16; offset > 0; offset >>= 1)
+            {
+                sumX += __shfl_down_sync(mask, sumX, offset);
+                sumY += __shfl_down_sync(mask, sumY, offset);
+            }
+            if (lane == 0)
+            {
+                centroid->x = sumX / n;
+                centroid->y = sumY / n;
+            }
+        }
+    }
+
+    // Evaluates candidate energies with warp reductions and one block per point.
+    __global__ void updateSnakeKernel(
+        const float2 *pointsIn, float2 *pointsOut, const float *gradMag,
+        const float2 *centroid, int n, int cols, int rows, float alpha,
+        float beta, float gamma, float balloonWeight, int windowRadius,
+        int windowSize, float *pointMovement,
+        const MovementConvergenceState *convergenceState)
     {
         const int i = blockIdx.x;
         const int tid = threadIdx.x;
-        if (i >= n || tid >= windowSize)
+        if (convergenceState->converged)
+        {
+            if (tid == 0)
+            {
+                pointsOut[i] = pointsIn[i];
+                pointMovement[i] = 0.0f;
+            }
             return;
+        }
 
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int warpCount = (blockDim.x + 31) >> 5;
+        const unsigned int mask = __activemask();
         const int windowDim = 2 * windowRadius + 1;
-        __shared__ float eCont[49];
-        __shared__ float eCurv[49];
-        __shared__ float maxContShared[49];
-        __shared__ float maxCurvShared[49];
-        __shared__ float bestEnergyShared[49];
-        __shared__ int bestIdxShared[49];
 
-        const int prev = (i - 1 + n) % n;
-        const int next = (i + 1) % n;
-        const float2 pPrev = pointsIn[prev];
-        const float2 pCurr = pointsIn[i];
-        const float2 pNext = pointsIn[next];
+        __shared__ float2 sharedPrev;
+        __shared__ float2 sharedCurr;
+        __shared__ float2 sharedNext;
+        __shared__ float sharedNormalX;
+        __shared__ float sharedNormalY;
+        __shared__ int sharedBaseX;
+        __shared__ int sharedBaseY;
+        __shared__ float warpMaxCont[2];
+        __shared__ float warpMaxCurv[2];
+        __shared__ float warpBestEnergy[2];
+        __shared__ int warpBestIndex[2];
 
-        float tx = pNext.x - pPrev.x;
-        float ty = pNext.y - pPrev.y;
-        const float tangentLength = hypotf(tx, ty);
-        float nxNorm = 0.0f;
-        float nyNorm = 0.0f;
-        if (tangentLength > ENERGY_EPSILON)
+        if (tid == 0)
         {
-            nxNorm = -ty / tangentLength;
-            nyNorm = tx / tangentLength;
-            const float toCenterX = centroid->x - pCurr.x;
-            const float toCenterY = centroid->y - pCurr.y;
-            if (nxNorm * toCenterX + nyNorm * toCenterY < 0.0f)
+            const int prev = (i - 1 + n) % n;
+            const int next = (i + 1) % n;
+            sharedPrev = pointsIn[prev];
+            sharedCurr = pointsIn[i];
+            sharedNext = pointsIn[next];
+            sharedBaseX = __float2int_rn(sharedCurr.x);
+            sharedBaseY = __float2int_rn(sharedCurr.y);
+
+            const float tx = sharedNext.x - sharedPrev.x;
+            const float ty = sharedNext.y - sharedPrev.y;
+            const float tangentLength = hypotf(tx, ty);
+            sharedNormalX = 0.0f;
+            sharedNormalY = 0.0f;
+            if (tangentLength > ENERGY_EPSILON)
             {
-                nxNorm = -nxNorm;
-                nyNorm = -nyNorm;
+                sharedNormalX = -ty / tangentLength;
+                sharedNormalY = tx / tangentLength;
+                const float toCenterX = centroid->x - sharedCurr.x;
+                const float toCenterY = centroid->y - sharedCurr.y;
+                if (sharedNormalX * toCenterX + sharedNormalY * toCenterY < 0.0f)
+                {
+                    sharedNormalX = -sharedNormalX;
+                    sharedNormalY = -sharedNormalY;
+                }
+            }
+        }
+        __syncthreads();
+
+        float cont = 0.0f;
+        float curv = 0.0f;
+        float eBalloon = 0.0f;
+        float eImg = 0.0f;
+        if (tid < windowSize)
+        {
+            const int dy = (tid / windowDim) - windowRadius;
+            const int dx = (tid % windowDim) - windowRadius;
+            const float candidateX = static_cast<float>(
+                clampDevice(sharedBaseX + dx, 1, cols - 2));
+            const float candidateY = static_cast<float>(
+                clampDevice(sharedBaseY + dy, 1, rows - 2));
+
+            const float distPrevX = candidateX - sharedPrev.x;
+            const float distPrevY = candidateY - sharedPrev.y;
+            const float distNextX = sharedNext.x - candidateX;
+            const float distNextY = sharedNext.y - candidateY;
+            cont = distPrevX * distPrevX + distPrevY * distPrevY +
+                   distNextX * distNextX + distNextY * distNextY;
+
+            const float d2x = sharedPrev.x - 2.0f * candidateX + sharedNext.x;
+            const float d2y = sharedPrev.y - 2.0f * candidateY + sharedNext.y;
+            curv = d2x * d2x + d2y * d2y;
+
+            const float moveX = candidateX - sharedCurr.x;
+            const float moveY = candidateY - sharedCurr.y;
+            eBalloon = -(moveX * sharedNormalX + moveY * sharedNormalY) /
+                       windowRadius;
+            const int pixelX =
+                clampDevice(__float2int_rn(candidateX), 1, cols - 2);
+            const int pixelY =
+                clampDevice(__float2int_rn(candidateY), 1, rows - 2);
+            eImg = -gradMag[pixelY * cols + pixelX];
+        }
+
+        float maxCont = cont;
+        float maxCurv = curv;
+        const int warpWidth = blockDim.x < 32 ? blockDim.x : 32;
+        for (int offset = warpWidth / 2; offset > 0; offset >>= 1)
+        {
+            maxCont = fmaxf(maxCont,
+                            __shfl_down_sync(mask, maxCont, offset));
+            maxCurv = fmaxf(maxCurv,
+                            __shfl_down_sync(mask, maxCurv, offset));
+        }
+
+        if (warpCount > 1)
+        {
+            if (lane == 0)
+            {
+                warpMaxCont[warp] = maxCont;
+                warpMaxCurv[warp] = maxCurv;
+            }
+            __syncthreads();
+            float blockMaxCont = 0.0f;
+            float blockMaxCurv = 0.0f;
+            if (lane == 0)
+            {
+                blockMaxCont = fmaxf(warpMaxCont[0], warpMaxCont[1]);
+                blockMaxCurv = fmaxf(warpMaxCurv[0], warpMaxCurv[1]);
+            }
+            maxCont = __shfl_sync(mask, blockMaxCont, 0);
+            maxCurv = __shfl_sync(mask, blockMaxCurv, 0);
+        }
+        else
+        {
+            maxCont = __shfl_sync(mask, maxCont, 0);
+            maxCurv = __shfl_sync(mask, maxCurv, 0);
+        }
+
+        float energy = FLT_MAX;
+        if (tid < windowSize)
+        {
+            energy = alpha * (cont / fmaxf(ENERGY_EPSILON, maxCont)) +
+                     beta * (curv / fmaxf(ENERGY_EPSILON, maxCurv)) +
+                     balloonWeight * eBalloon + gamma * eImg;
+        }
+        int bestIndex = tid;
+        float bestEnergy = energy;
+        for (int offset = warpWidth / 2; offset > 0; offset >>= 1)
+        {
+            const float otherEnergy =
+                __shfl_down_sync(mask, bestEnergy, offset);
+            const int otherIndex = __shfl_down_sync(mask, bestIndex, offset);
+            if (otherEnergy < bestEnergy ||
+                (otherEnergy == bestEnergy && otherIndex < bestIndex))
+            {
+                bestEnergy = otherEnergy;
+                bestIndex = otherIndex;
             }
         }
 
-        const int dy = (tid / windowDim) - windowRadius;
-        const int dx = (tid % windowDim) - windowRadius;
-        const float candidateX = static_cast<float>(clampDevice(
-            __float2int_rn(pCurr.x + dx), 1, cols - 2));
-        const float candidateY = static_cast<float>(clampDevice(
-            __float2int_rn(pCurr.y + dy), 1, rows - 2));
-
-        const float distPrevX = candidateX - pPrev.x;
-        const float distPrevY = candidateY - pPrev.y;
-        const float distNextX = pNext.x - candidateX;
-        const float distNextY = pNext.y - candidateY;
-        const float cont = distPrevX * distPrevX + distPrevY * distPrevY +
-                           distNextX * distNextX + distNextY * distNextY;
-        eCont[tid] = cont;
-        maxContShared[tid] = cont;
-
-        const float d2x = pPrev.x - 2.0f * candidateX + pNext.x;
-        const float d2y = pPrev.y - 2.0f * candidateY + pNext.y;
-        const float curv = d2x * d2x + d2y * d2y;
-        eCurv[tid] = curv;
-        maxCurvShared[tid] = curv;
-
-        const float moveX = candidateX - pCurr.x;
-        const float moveY = candidateY - pCurr.y;
-        const float eBalloon = -(moveX * nxNorm + moveY * nyNorm) / windowRadius;
-        const int pixelX = clampDevice(__float2int_rn(candidateX), 1, cols - 2);
-        const int pixelY = clampDevice(__float2int_rn(candidateY), 1, rows - 2);
-        const float eImg = -gradMag[pixelY * cols + pixelX];
-
-        __syncthreads();
-
-        // This reduction handles 49 values: the first stride folds indices 32-48
-        // into 0-16, then the remaining power-of-two reduction completes the max.
-        for (int stride = 32; stride > 0; stride >>= 1)
+        if (warpCount > 1)
         {
-            if (tid < stride && tid + stride < windowSize)
+            if (lane == 0)
             {
-                maxContShared[tid] = fmaxf(maxContShared[tid], maxContShared[tid + stride]);
-                maxCurvShared[tid] = fmaxf(maxCurvShared[tid], maxCurvShared[tid + stride]);
+                warpBestEnergy[warp] = bestEnergy;
+                warpBestIndex[warp] = bestIndex;
             }
             __syncthreads();
+            float blockBestEnergy = FLT_MAX;
+            int blockBestIndex = windowSize;
+            if (lane == 0)
+            {
+                for (int w = 0; w < warpCount; ++w)
+                {
+                    if (warpBestEnergy[w] < blockBestEnergy ||
+                        (warpBestEnergy[w] == blockBestEnergy &&
+                         warpBestIndex[w] < blockBestIndex))
+                    {
+                        blockBestEnergy = warpBestEnergy[w];
+                        blockBestIndex = warpBestIndex[w];
+                    }
+                }
+            }
+            bestIndex = __shfl_sync(mask, blockBestIndex, 0);
         }
-
-        const float maxCont = fmaxf(ENERGY_EPSILON, maxContShared[0]);
-        const float maxCurv = fmaxf(ENERGY_EPSILON, maxCurvShared[0]);
-        const float totalEnergy = alpha * (eCont[tid] / maxCont) +
-                                  beta * (eCurv[tid] / maxCurv) +
-                                  balloonWeight * eBalloon + gamma * eImg;
-        bestEnergyShared[tid] = totalEnergy;
-        bestIdxShared[tid] = tid;
-        __syncthreads();
-
-        for (int stride = 32; stride > 0; stride >>= 1)
+        else
         {
-            if (tid < stride && tid + stride < windowSize &&
-                bestEnergyShared[tid + stride] < bestEnergyShared[tid])
-            {
-                bestEnergyShared[tid] = bestEnergyShared[tid + stride];
-                bestIdxShared[tid] = bestIdxShared[tid + stride];
-            }
-            __syncthreads();
+            bestIndex = __shfl_sync(mask, bestIndex, 0);
         }
 
         if (tid == 0)
         {
-            const int bestTid = bestIdxShared[0];
-            const int bestDy = (bestTid / windowDim) - windowRadius;
-            const int bestDx = (bestTid % windowDim) - windowRadius;
+            const int bestDy = (bestIndex / windowDim) - windowRadius;
+            const int bestDx = (bestIndex % windowDim) - windowRadius;
             const float2 bestPoint = make_float2(
-                static_cast<float>(clampDevice(__float2int_rn(pCurr.x) + bestDx, 1, cols - 2)),
-                static_cast<float>(clampDevice(__float2int_rn(pCurr.y) + bestDy, 1, rows - 2)));
+                static_cast<float>(
+                    clampDevice(sharedBaseX + bestDx, 1, cols - 2)),
+                static_cast<float>(
+                    clampDevice(sharedBaseY + bestDy, 1, rows - 2)));
             pointsOut[i] = bestPoint;
-            if (fabsf(bestPoint.x - pCurr.x) > GEOMETRY_EPSILON ||
-                fabsf(bestPoint.y - pCurr.y) > GEOMETRY_EPSILON)
-                atomicAdd(pointsMoved, 1);
+            const int movementX =
+                __float2int_rn(bestPoint.x) - __float2int_rn(sharedCurr.x);
+            const int movementY =
+                __float2int_rn(bestPoint.y) - __float2int_rn(sharedCurr.y);
+            pointMovement[i] =
+                hypotf(static_cast<float>(movementX),
+                       static_cast<float>(movementY));
         }
     }
 
-    __global__ void computeSegmentLengthsKernel(const float2 *points,
-                                                float *lengths, int n)
+    __global__ void reducePointMovementKernel(
+        const float *pointMovement, int count,
+        MovementConvergenceState *convergenceState,
+        float meanThreshold, float maxThreshold, int stableChecksRequired,
+        int resampled, int iteration)
     {
-        const int i = blockIdx.x * blockDim.x + threadIdx.x;
-        if (i < n)
-        {
-            const float2 a = points[i];
-            const float2 b = points[(i + 1) % n];
-            lengths[i] = hypotf(b.x - a.x, b.y - a.y);
-        }
-    }
-
-    // cumulative[i] is the distance from point 0 to the start of segment i.
-    // The exclusive scan is performed by Thrust on the GPU.
-    __global__ void resampleContourKernel(const float2 *points,
-                                          const float *lengths,
-                                          const float *cumulative,
-                                          float2 *resampled,
-                                          int oldCount, int newCount,
-                                          float perimeter)
-    {
-        const int outIndex = blockIdx.x * blockDim.x + threadIdx.x;
-        if (outIndex >= newCount)
+        __shared__ float warpSums[REDUCTION_BLOCK_SIZE / 32];
+        __shared__ float warpMaxima[REDUCTION_BLOCK_SIZE / 32];
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        if (convergenceState->converged)
             return;
 
-        const float target = perimeter * static_cast<float>(outIndex) / newCount;
-        int low = 0;
-        int high = oldCount - 1;
-        while (low < high)
+        float movementSum = 0.0f;
+        float movementMax = 0.0f;
+        for (int i = tid; i < count; i += blockDim.x)
         {
-            const int mid = (low + high) / 2;
-            if (cumulative[mid] + lengths[mid] < target)
-                low = mid + 1;
-            else
-                high = mid;
+            const float movement = pointMovement[i];
+            movementSum += movement;
+            movementMax = fmaxf(movementMax, movement);
         }
 
-        const int segment = low;
-        const float segmentLength = lengths[segment];
-        const float t = (segmentLength > ENERGY_EPSILON)
-                            ? (target - cumulative[segment]) / segmentLength
-                            : 0.0f;
-        const float2 a = points[segment];
-        const float2 b = points[(segment + 1) % oldCount];
-        resampled[outIndex] = make_float2(a.x + t * (b.x - a.x),
-                                          a.y + t * (b.y - a.y));
+        const unsigned int mask = 0xffffffffu;
+        for (int offset = 16; offset > 0; offset >>= 1)
+        {
+            movementSum += __shfl_down_sync(mask, movementSum, offset);
+            movementMax = fmaxf(
+                movementMax, __shfl_down_sync(mask, movementMax, offset));
+        }
+        if (lane == 0)
+        {
+            warpSums[warp] = movementSum;
+            warpMaxima[warp] = movementMax;
+        }
+        __syncthreads();
+
+        if (warp == 0)
+        {
+            movementSum = lane < REDUCTION_BLOCK_SIZE / 32
+                              ? warpSums[lane]
+                              : 0.0f;
+            movementMax = lane < REDUCTION_BLOCK_SIZE / 32
+                              ? warpMaxima[lane]
+                              : 0.0f;
+            for (int offset = 16; offset > 0; offset >>= 1)
+            {
+                movementSum += __shfl_down_sync(mask, movementSum, offset);
+                movementMax = fmaxf(
+                    movementMax, __shfl_down_sync(mask, movementMax, offset));
+            }
+            if (lane == 0)
+            {
+                updateConvergenceState(
+                    convergenceState, movementSum, movementMax, count,
+                    meanThreshold, maxThreshold, stableChecksRequired,
+                    resampled, iteration);
+            }
+        }
     }
 
-    void resampleContourGPU(float2 **d_pointsInOut, float2 **d_pointsScratch,
-                            int &count, int &capacity,
-                            float **d_lengths, float **d_cumulative,
-                            float spacing)
+    __global__ void reducePointMovementPartialsKernel(
+        const float *pointMovement, int count, float2 *partials,
+        const MovementConvergenceState *convergenceState)
     {
-        computeSegmentLengthsKernel<<<(count + 255) / 256, 256>>>(
-            *d_pointsInOut, *d_lengths, count);
-        checkCuda(cudaGetLastError(), "computeSegmentLengthsKernel launch");
-
-        thrust::device_ptr<float> lengthsBegin(*d_lengths);
-        thrust::device_ptr<float> cumulativeBegin(*d_cumulative);
-        thrust::exclusive_scan(lengthsBegin, lengthsBegin + count, cumulativeBegin);
-        const float perimeter = thrust::reduce(lengthsBegin, lengthsBegin + count,
-                                                0.0f, thrust::plus<float>());
-        if (perimeter <= GEOMETRY_EPSILON)
+        if (convergenceState->converged)
             return;
 
-        const int newCount = std::max(3, static_cast<int>(std::round(perimeter / spacing)));
-        const bool growBuffers = newCount > capacity;
-        if (growBuffers)
+        __shared__ float warpSums[REDUCTION_BLOCK_SIZE / 32];
+        __shared__ float warpMaxima[REDUCTION_BLOCK_SIZE / 32];
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        float movementSum = 0.0f;
+        float movementMax = 0.0f;
+        for (int i = blockIdx.x * blockDim.x + tid; i < count;
+             i += gridDim.x * blockDim.x)
         {
-            capacity = std::max(newCount, capacity * 2);
-            checkCuda(cudaFree(*d_pointsScratch), "free contour scratch for resize");
-            checkCuda(cudaMalloc(d_pointsScratch, capacity * sizeof(float2)),
-                      "allocate contour scratch for resize");
+            const float movement = pointMovement[i];
+            movementSum += movement;
+            movementMax = fmaxf(movementMax, movement);
         }
 
-        resampleContourKernel<<<(newCount + 255) / 256, 256>>>(
-            *d_pointsInOut, *d_lengths, *d_cumulative, *d_pointsScratch,
-            count, newCount, perimeter);
-        checkCuda(cudaGetLastError(), "resampleContourKernel launch");
-        if (growBuffers)
+        const unsigned int mask = 0xffffffffu;
+        for (int offset = 16; offset > 0; offset >>= 1)
         {
-            checkCuda(cudaDeviceSynchronize(), "synchronize contour resampling");
-            std::swap(*d_pointsInOut, *d_pointsScratch);
-            checkCuda(cudaFree(*d_pointsScratch), "free old contour buffer after resize");
-            checkCuda(cudaMalloc(d_pointsScratch, capacity * sizeof(float2)),
-                      "allocate replacement contour buffer");
-            checkCuda(cudaFree(*d_lengths), "free segment lengths after resize");
-            checkCuda(cudaFree(*d_cumulative), "free cumulative lengths after resize");
-            checkCuda(cudaMalloc(d_lengths, capacity * sizeof(float)),
-                      "allocate segment lengths after resize");
-            checkCuda(cudaMalloc(d_cumulative, capacity * sizeof(float)),
-                      "allocate cumulative lengths after resize");
+            movementSum += __shfl_down_sync(mask, movementSum, offset);
+            movementMax = fmaxf(
+                movementMax, __shfl_down_sync(mask, movementMax, offset));
         }
-        else
+        if (lane == 0)
         {
-            std::swap(*d_pointsInOut, *d_pointsScratch);
+            warpSums[warp] = movementSum;
+            warpMaxima[warp] = movementMax;
         }
-        count = newCount;
+        __syncthreads();
+
+        if (warp == 0)
+        {
+            movementSum = lane < REDUCTION_BLOCK_SIZE / 32
+                              ? warpSums[lane]
+                              : 0.0f;
+            movementMax = lane < REDUCTION_BLOCK_SIZE / 32
+                              ? warpMaxima[lane]
+                              : 0.0f;
+            for (int offset = 16; offset > 0; offset >>= 1)
+            {
+                movementSum += __shfl_down_sync(mask, movementSum, offset);
+                movementMax = fmaxf(
+                    movementMax, __shfl_down_sync(mask, movementMax, offset));
+            }
+            if (lane == 0)
+                partials[blockIdx.x] = make_float2(movementSum, movementMax);
+        }
     }
+
+    __global__ void finalizePointMovementPartialsKernel(
+        const float2 *partials, int partialCount, int count,
+        MovementConvergenceState *convergenceState,
+        float meanThreshold, float maxThreshold, int stableChecksRequired,
+        int resampled, int iteration)
+    {
+        __shared__ float warpSums[REDUCTION_BLOCK_SIZE / 32];
+        __shared__ float warpMaxima[REDUCTION_BLOCK_SIZE / 32];
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        if (convergenceState->converged)
+            return;
+
+        float movementSum = 0.0f;
+        float movementMax = 0.0f;
+        for (int i = tid; i < partialCount; i += blockDim.x)
+        {
+            movementSum += partials[i].x;
+            movementMax = fmaxf(movementMax, partials[i].y);
+        }
+
+        const unsigned int mask = 0xffffffffu;
+        for (int offset = 16; offset > 0; offset >>= 1)
+        {
+            movementSum += __shfl_down_sync(mask, movementSum, offset);
+            movementMax = fmaxf(
+                movementMax, __shfl_down_sync(mask, movementMax, offset));
+        }
+        if (lane == 0)
+        {
+            warpSums[warp] = movementSum;
+            warpMaxima[warp] = movementMax;
+        }
+        __syncthreads();
+
+        if (warp == 0)
+        {
+            movementSum = lane < REDUCTION_BLOCK_SIZE / 32
+                              ? warpSums[lane]
+                              : 0.0f;
+            movementMax = lane < REDUCTION_BLOCK_SIZE / 32
+                              ? warpMaxima[lane]
+                              : 0.0f;
+            for (int offset = 16; offset > 0; offset >>= 1)
+            {
+                movementSum += __shfl_down_sync(mask, movementSum, offset);
+                movementMax = fmaxf(
+                    movementMax, __shfl_down_sync(mask, movementMax, offset));
+            }
+            if (lane == 0)
+            {
+                updateConvergenceState(
+                    convergenceState, movementSum, movementMax, count,
+                    meanThreshold, maxThreshold, stableChecksRequired,
+                    resampled, iteration);
+            }
+        }
+    }
+
 }
 
 Snake_GPU::Snake_GPU(double alpha, double beta, double gamma,
@@ -513,30 +775,14 @@ cv::Mat Snake_GPU::sharpenImageFFT(const cv::Mat &image,
     {
         throw std::invalid_argument("FFT sharpening requires a non-empty image.");
     }
-
-    cv::Mat gray;
-    if (image.channels() == 3)
-    {
-        cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
-    }
-    else if (image.channels() == 4)
-    {
-        cv::cvtColor(image, gray, cv::COLOR_BGRA2GRAY);
-    }
-    else if (image.channels() == 1)
-    {
-        gray = image.clone();
-    }
-    else
+    if (image.channels() != 1 && image.channels() != 3 &&
+        image.channels() != 4)
     {
         throw std::invalid_argument(
             "FFT sharpening requires an image with 1, 3, or 4 channels.");
     }
 
-    if (gray.depth() != CV_8U)
-    {
-        gray.convertTo(gray, CV_8U);
-    }
+    const cv::Mat gray = convertToGray8(image);
 
     cv::Mat inputFloat;
     gray.convertTo(inputFloat, CV_32F);
@@ -579,9 +825,11 @@ cv::Mat Snake_GPU::sharpenImageFFT(const cv::Mat &image,
     return colorSharpened;
 }
 
-void Snake_GPU::run(int maxIterations)
+void Snake_GPU::run(int maxIterations, float meanMovementThreshold,
+                    float maxMovementThreshold, int stableChecksRequired)
 {
-    if (!canRun(maxIterations, "Snake_GPU"))
+    if (!canRun(maxIterations, "Snake_GPU", meanMovementThreshold,
+                maxMovementThreshold, stableChecksRequired))
     {
         return;
     }
@@ -592,132 +840,258 @@ void Snake_GPU::run(int maxIterations)
     const int cols = m_image.cols;
     const int rows = m_image.rows;
 
-    // Compute the gradient magnitude of the image for external energy.
-    float *d_gradMag = computeGradientMagnitudeGPU(
-        m_image, m_gaussianSigma);
+    // Use the shared image conversion and Gaussian weights for CPU/GPU parity.
+    const cv::Mat gray = convertToGray8(m_image);
+    float gaussianWeights[SnakeConstants::GAUSSIAN_SIZE];
+    buildGaussianKernel(m_gaussianSigma, gaussianWeights);
+    float *d_gradMag = computeGradientMagnitudeGPU(gray, gaussianWeights);
 
     // Allocate GPU buffers for the contour and evolution state.
     float2 *d_pointsA = nullptr;
     float2 *d_pointsB = nullptr;
     float2 *d_centroid = nullptr;
-    float *d_lengths = nullptr;
-    float *d_cumulative = nullptr;
-    int *d_pointsMoved = nullptr;
+    float *d_pointMovement = nullptr;
+    float2 *d_movementPartials = nullptr;
+    MovementConvergenceState *d_convergenceState = nullptr;
 
     int count = static_cast<int>(m_snakePoints.size());
     int capacity = std::max(count * 2, 2048);
+    int movementCapacity = capacity;
     checkCuda(cudaMalloc(&d_pointsA, capacity * sizeof(float2)), "cudaMalloc d_pointsA");
     checkCuda(cudaMalloc(&d_pointsB, capacity * sizeof(float2)), "cudaMalloc d_pointsB");
     checkCuda(cudaMalloc(&d_centroid, sizeof(float2)), "cudaMalloc d_centroid");
-    checkCuda(cudaMalloc(&d_lengths, capacity * sizeof(float)), "cudaMalloc d_lengths");
-    checkCuda(cudaMalloc(&d_cumulative, capacity * sizeof(float)), "cudaMalloc d_cumulative");
-    checkCuda(cudaMalloc(&d_pointsMoved, sizeof(int)), "cudaMalloc d_pointsMoved");
+    checkCuda(cudaMalloc(&d_pointMovement, capacity * sizeof(float)),
+              "cudaMalloc d_pointMovement");
+    checkCuda(cudaMalloc(&d_movementPartials,
+                         MAX_MOVEMENT_REDUCTION_BLOCKS * sizeof(float2)),
+              "cudaMalloc d_movementPartials");
+    checkCuda(cudaMalloc(&d_convergenceState,
+                         sizeof(MovementConvergenceState)),
+              "cudaMalloc d_convergenceState");
+    checkCuda(cudaMemset(d_convergenceState, 0,
+                         sizeof(MovementConvergenceState)),
+              "initialize d_convergenceState");
 
     // Convert the initial snake points to floating-point for GPU evolution.
+    const std::vector<cv::Point2f> initialPoints =
+        convertToFloatPoints(m_snakePoints);
     std::vector<float2> hostPoints(count);
     for (int i = 0; i < count; ++i)
-        hostPoints[i] = make_float2(static_cast<float>(m_snakePoints[i].x),
-                                    static_cast<float>(m_snakePoints[i].y));
+        hostPoints[i] = make_float2(initialPoints[i].x, initialPoints[i].y);
     checkCuda(cudaMemcpy(d_pointsA, hostPoints.data(), count * sizeof(float2),
                          cudaMemcpyHostToDevice), "copy initial contour to GPU");
 
     float2 *d_pointsIn = d_pointsA;
     float2 *d_pointsOut = d_pointsB;
 
-    const auto evolutionStart = std::chrono::high_resolution_clock::now();
-
-    cudaEvent_t evolutionStartEvent;
-    cudaEvent_t evolutionStopEvent;
-    checkCuda(cudaEventCreate(&evolutionStartEvent), "create evolution start event");
-    checkCuda(cudaEventCreate(&evolutionStopEvent), "create evolution stop event");
-
     const int windowSize =
         (2 * m_windowRadius + 1) * (2 * m_windowRadius + 1);
+    int updateBlockSize = 1;
+    while (updateBlockSize < windowSize)
+        updateBlockSize *= 2;
 
     // Warm up the CUDA context and kernels without changing the initial contour.
-    checkCuda(cudaMemset(d_pointsMoved, 0, sizeof(int)), "reset warmup pointsMoved");
-    computeCentroidKernel<<<1, 1>>>(d_pointsIn, count, d_centroid);
-    updateSnakeKernel<<<count, windowSize>>>(
+    computeCentroidKernel<<<1, 256>>>(d_pointsIn, count, d_centroid,
+                                      d_convergenceState);
+    updateSnakeKernel<<<count, updateBlockSize>>>(
         d_pointsIn, d_pointsOut, d_gradMag, d_centroid,
         count, cols, rows,
         static_cast<float>(m_alpha), static_cast<float>(m_beta),
         static_cast<float>(m_gamma), static_cast<float>(m_balloonWeight),
-        m_windowRadius, windowSize, d_pointsMoved);
+        m_windowRadius, windowSize, d_pointMovement, d_convergenceState);
     checkCuda(cudaDeviceSynchronize(), "warmup GPU kernels");
     std::swap(d_pointsIn, d_pointsOut);
     std::swap(d_pointsIn, d_pointsOut);
 
-    checkCuda(cudaEventRecord(evolutionStartEvent), "record evolution start");
-
-    // Main iterative evolution loop.
+    const auto evolutionStart = std::chrono::high_resolution_clock::now();
+    // Main iterative evolution loop. Convergence is tracked on the GPU and
+    // polled periodically; updateSnakeKernel copies points through after stopping.
     for (int iter = 0; iter < maxIterations; ++iter)
     {
+        bool resampled = false;
         // Resample the contour every RESAMPLE_INTERVAL iterations if it has enough points.
         if (iter > 0 && iter % m_resampleInterval == 0 &&
             count > RESAMPLE_POINT_THRESHOLD)
         {
-            resampleContourGPU(&d_pointsIn, &d_pointsOut, count, capacity,
-                               &d_lengths, &d_cumulative, m_resampleSpacing);
+            hostPoints.resize(count);
+            checkCuda(cudaMemcpy(hostPoints.data(), d_pointsIn,
+                                 count * sizeof(float2),
+                                 cudaMemcpyDeviceToHost),
+                      "copy contour for shared resampling");
+            std::vector<cv::Point2f> hostContour(count);
+            for (int i = 0; i < count; ++i)
+                hostContour[i] = cv::Point2f(hostPoints[i].x, hostPoints[i].y);
+            const std::vector<cv::Point2f> resampledContour =
+                resampleClosedContour(hostContour, m_resampleSpacing);
+            const int newCount = static_cast<int>(resampledContour.size());
+            std::vector<float2> resampledPoints(newCount);
+            for (int i = 0; i < newCount; ++i)
+                resampledPoints[i] =
+                    make_float2(resampledContour[i].x, resampledContour[i].y);
+
+            if (newCount > capacity)
+            {
+                const int newCapacity = std::max(newCount, capacity * 2);
+                float2 *resizedPointsIn = nullptr;
+                float2 *resizedPointsOut = nullptr;
+                checkCuda(cudaMalloc(&resizedPointsIn,
+                                     newCapacity * sizeof(float2)),
+                          "allocate resized input contour");
+                checkCuda(cudaMalloc(&resizedPointsOut,
+                                     newCapacity * sizeof(float2)),
+                          "allocate resized output contour");
+                if (newCount > 0)
+                {
+                    checkCuda(cudaMemcpy(resizedPointsIn, resampledPoints.data(),
+                                         newCount * sizeof(float2),
+                                         cudaMemcpyHostToDevice),
+                              "copy resampled contour to resized buffer");
+                }
+                checkCuda(cudaFree(d_pointsIn),
+                          "free old input contour after resize");
+                checkCuda(cudaFree(d_pointsOut),
+                          "free old output contour after resize");
+                d_pointsIn = resizedPointsIn;
+                d_pointsOut = resizedPointsOut;
+                capacity = newCapacity;
+
+                if (capacity > movementCapacity)
+                {
+                    float *resizedMovement = nullptr;
+                    checkCuda(cudaMalloc(&resizedMovement,
+                                         capacity * sizeof(float)),
+                              "allocate resized point movement buffer");
+                    checkCuda(cudaFree(d_pointMovement),
+                              "free old point movement buffer");
+                    d_pointMovement = resizedMovement;
+                    movementCapacity = capacity;
+                }
+            }
+            else if (newCount > 0)
+            {
+                checkCuda(cudaMemcpy(d_pointsOut, resampledPoints.data(),
+                                     newCount * sizeof(float2),
+                                     cudaMemcpyHostToDevice),
+                          "copy resampled contour to GPU");
+                std::swap(d_pointsIn, d_pointsOut);
+            }
+
+            count = newCount;
+            resampled = true;
+            if (count < SnakeConstants::MIN_CONTOUR_POINTS)
+                break;
         }
         // Compute the centroid of the current contour points.
-        computeCentroidKernel<<<1, 1>>>(d_pointsIn, count, d_centroid);
+        computeCentroidKernel<<<1, 256>>>(d_pointsIn, count, d_centroid,
+                                          d_convergenceState);
         checkCuda(cudaGetLastError(), "computeCentroidKernel launch");
-        checkCuda(cudaMemset(d_pointsMoved, 0, sizeof(int)), "reset pointsMoved");
         // Update the contour points based on energy minimization.
-        updateSnakeKernel<<<count, windowSize>>>(
+        updateSnakeKernel<<<count, updateBlockSize>>>(
             d_pointsIn, d_pointsOut, d_gradMag, d_centroid,
             count, cols, rows,
             static_cast<float>(m_alpha), static_cast<float>(m_beta),
             static_cast<float>(m_gamma), static_cast<float>(m_balloonWeight),
-            m_windowRadius, windowSize, d_pointsMoved);
+            m_windowRadius, windowSize, d_pointMovement,
+            d_convergenceState);
         checkCuda(cudaGetLastError(), "updateSnakeKernel launch");
 
         std::swap(d_pointsIn, d_pointsOut);
 
+        if (count > MULTI_BLOCK_MOVEMENT_THRESHOLD)
+        {
+            const int partialCount = std::min(
+                (count - 1) / REDUCTION_BLOCK_SIZE + 1,
+                MAX_MOVEMENT_REDUCTION_BLOCKS);
+            reducePointMovementPartialsKernel<<<partialCount,
+                                                REDUCTION_BLOCK_SIZE>>>(
+                d_pointMovement, count, d_movementPartials,
+                d_convergenceState);
+            checkCuda(cudaGetLastError(),
+                      "reducePointMovementPartialsKernel launch");
+            finalizePointMovementPartialsKernel<<<1, REDUCTION_BLOCK_SIZE>>>(
+                d_movementPartials, partialCount, count, d_convergenceState,
+                meanMovementThreshold, maxMovementThreshold,
+                stableChecksRequired, resampled ? 1 : 0, iter + 1);
+            checkCuda(cudaGetLastError(),
+                      "finalizePointMovementPartialsKernel launch");
+        }
+        else
+        {
+            reducePointMovementKernel<<<1, REDUCTION_BLOCK_SIZE>>>(
+                d_pointMovement, count, d_convergenceState,
+                meanMovementThreshold, maxMovementThreshold,
+                stableChecksRequired, resampled ? 1 : 0, iter + 1);
+            checkCuda(cudaGetLastError(), "reducePointMovementKernel launch");
+        }
+
         const bool reportIteration =
             ((iter + 1) % m_resampleInterval == 0) ||
             (iter == maxIterations - 1);
-        if (reportIteration)
+        const bool pollConvergence =
+            reportIteration ||
+            ((iter + 1) % CONVERGENCE_POLL_INTERVAL == 0);
+        MovementConvergenceState hostConvergenceState{};
+        if (pollConvergence)
         {
-            int pointsMoved = 0;
-            checkCuda(cudaMemcpy(&pointsMoved, d_pointsMoved, sizeof(int),
-                                 cudaMemcpyDeviceToHost), "copy pointsMoved");
-
+            checkCuda(cudaMemcpy(&hostConvergenceState, d_convergenceState,
+                                 sizeof(MovementConvergenceState),
+                                 cudaMemcpyDeviceToHost),
+                      "copy convergence state");
+        }
+        const bool converged = hostConvergenceState.converged != 0;
+        const bool movementStable =
+            hostConvergenceState.meanMovement <= meanMovementThreshold &&
+            hostConvergenceState.maxMovement <= maxMovementThreshold;
+        if (reportIteration || converged)
+        {
             hostPoints.resize(count);
             checkCuda(cudaMemcpy(hostPoints.data(), d_pointsIn,
                                  count * sizeof(float2), cudaMemcpyDeviceToHost),
                        "copy contour for visualization");
-            m_snakePoints.resize(count);
+            std::vector<cv::Point2f> contour(count);
             for (int i = 0; i < count; ++i)
-                m_snakePoints[i] = cv::Point(cvRound(hostPoints[i].x),
-                                             cvRound(hostPoints[i].y));
+                contour[i] = cv::Point2f(hostPoints[i].x, hostPoints[i].y);
+            m_snakePoints = convertToIntegerPoints(contour);
 
-            visualizeProgress(m_snakePoints, iter + 1);
-            // Report progress and check for convergence.
-            if (pointsMoved < std::max(1, count / 50))
-            {
-                std::cout << "Snake converged at iteration " << (iter + 1) << ".\n";
-                break;
-            }
+            const int reportedIteration =
+                converged ? hostConvergenceState.convergenceIteration
+                          : iter + 1;
+            visualizeProgress(m_snakePoints, reportedIteration);
+            std::cout << std::fixed << std::setprecision(4)
+                      << "GPU iteration " << reportedIteration
+                      << ": mean movement="
+                      << hostConvergenceState.meanMovement
+                      << " px, max movement="
+                      << hostConvergenceState.maxMovement
+                      << " px, stable checks="
+                      << hostConvergenceState.stableChecks << "/"
+                      << stableChecksRequired << ", status="
+                      << (converged ? "converged"
+                                    : movementStable ? "stable" : "moving")
+                      << ".\n";
+        }
+        if (converged)
+        {
+            break;
         }
     }
-
-    checkCuda(cudaEventRecord(evolutionStopEvent), "record evolution stop");
-    checkCuda(cudaEventSynchronize(evolutionStopEvent), "synchronize evolution stop");
-    float evolutionKernelTime = 0.0f;
-    checkCuda(cudaEventElapsedTime(
-                  &evolutionKernelTime, evolutionStartEvent, evolutionStopEvent),
-              "measure evolution elapsed time");
 
     // Ensure the returned contour reflects the final GPU state, including any
     // iterations after the last scheduled visualization point.
     hostPoints.resize(count);
-    checkCuda(cudaMemcpy(hostPoints.data(), d_pointsIn, count * sizeof(float2),
-                         cudaMemcpyDeviceToHost), "copy final contour");
-    m_snakePoints.resize(count);
+    if (count > 0)
+    {
+        checkCuda(cudaMemcpy(hostPoints.data(), d_pointsIn,
+                             count * sizeof(float2), cudaMemcpyDeviceToHost),
+                  "copy final contour");
+    }
+    std::vector<cv::Point2f> finalContour(count);
     for (int i = 0; i < count; ++i)
-        m_snakePoints[i] = cv::Point(cvRound(hostPoints[i].x),
-                                     cvRound(hostPoints[i].y));
+        finalContour[i] = cv::Point2f(hostPoints[i].x, hostPoints[i].y);
+    m_snakePoints = convertToIntegerPoints(finalContour);
+    const auto evolutionEnd = std::chrono::high_resolution_clock::now();
+    const double evolutionWallTime = std::chrono::duration<double, std::milli>(
+        evolutionEnd - evolutionStart).count();
 
     // Release GPU buffers used by the active contour evolution.
     checkCuda(cudaFree(d_gradMag), "cudaFree d_gradMag");
@@ -725,25 +1099,22 @@ void Snake_GPU::run(int maxIterations)
     checkCuda(cudaFree(d_pointsIn), "cudaFree d_pointsIn");
     checkCuda(cudaFree(d_pointsOut), "cudaFree d_pointsOut");
     checkCuda(cudaFree(d_centroid), "cudaFree d_centroid");
-    checkCuda(cudaFree(d_lengths), "cudaFree d_lengths");
-    checkCuda(cudaFree(d_cumulative), "cudaFree d_cumulative");
-    checkCuda(cudaFree(d_pointsMoved), "cudaFree d_pointsMoved");
-
-    checkCuda(cudaDeviceSynchronize(), "final GPU synchronization");
+    checkCuda(cudaFree(d_pointMovement), "cudaFree d_pointMovement");
+    checkCuda(cudaFree(d_movementPartials), "cudaFree d_movementPartials");
+    checkCuda(cudaFree(d_convergenceState),
+              "cudaFree d_convergenceState");
 
     // End timing the evolution and setup phases.
     const auto finishedTime = std::chrono::high_resolution_clock::now();
-    const double setupTime = std::chrono::duration<double, std::milli>(
-        evolutionStart - setupStart).count();
     const double totalActiveTime = std::chrono::duration<double, std::milli>(
         finishedTime - setupStart).count();
 
-    checkCuda(cudaEventDestroy(evolutionStartEvent), "destroy evolution start event");
-    checkCuda(cudaEventDestroy(evolutionStopEvent), "destroy evolution stop event");
+    const double setupTime = std::chrono::duration<double, std::milli>(
+        evolutionStart - setupStart).count();
 
     std::cout << "GPU setup time: " << setupTime << " ms\n";
-    std::cout << "GPU evolution kernel time: "
-              << evolutionKernelTime << " ms\n";
+    std::cout << "GPU evolution wall time: "
+              << evolutionWallTime << " ms\n";
     std::cout << "GPU total active time: "
               << totalActiveTime << " ms\n";
 

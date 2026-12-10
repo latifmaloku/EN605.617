@@ -17,6 +17,9 @@ namespace SnakeConstants
 
     inline constexpr int RESAMPLE_INTERVAL = 20;
     inline constexpr int RESAMPLE_POINT_THRESHOLD = 15;
+    inline constexpr int CONVERGENCE_STABLE_CHECKS = 3;
+    inline constexpr float CONVERGENCE_MEAN_MOVEMENT_THRESHOLD = 0.1f;
+    inline constexpr float CONVERGENCE_MAX_MOVEMENT_THRESHOLD = 1.6f;
     inline constexpr int MIN_CONTOUR_POINTS = 3;
     inline constexpr float INITIAL_RESAMPLE_SPACING = 10.0f;
     inline constexpr float RESAMPLE_SPACING = 4.0f;

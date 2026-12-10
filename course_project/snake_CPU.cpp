@@ -3,69 +3,18 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/highgui.hpp>
 #include <iostream>
+#include <iomanip>
 #include <vector>
 #include <cmath>
 #include <algorithm>
 #include <limits>
-#include <stdexcept>
 #include <chrono>
 namespace {
     using namespace SnakeConstants;
 
-    // Converts a vector of integer OpenCV points to floating-point points
-    std::vector<cv::Point2f> toFloatPoints(
-        const std::vector<cv::Point> &points)
+    // Computes the gradient magnitude from an 8-bit grayscale image.
+    cv::Mat computeGradientMagnitude(const cv::Mat &gray, float *weights)
     {
-        std::vector<cv::Point2f> result;
-        result.reserve(points.size());
-        for (const cv::Point &point : points)
-            result.emplace_back(static_cast<float>(point.x),
-                                static_cast<float>(point.y));
-        return result;
-    }
-
-    // Computes the gradient magnitude of the input image
-    cv::Mat computeGradientMagnitude(const cv::Mat &image, float gaussianSigma)
-    {
-        // Convert to grayscale if necessary
-        cv::Mat gray;
-        if (image.channels() == 3)
-        {
-            cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
-        }
-        else if (image.channels() == 4)
-        {
-            cv::cvtColor(image, gray, cv::COLOR_BGRA2GRAY);
-        }
-        else if (image.channels() == 1)
-        {
-            gray = image.clone();
-        }
-        else
-        {
-            throw std::runtime_error("Input image must have 1, 3, or 4 channels.");
-        }
-        // Ensure the image is in 8-bit unsigned format
-        if (gray.depth() != CV_8U)
-        {
-            gray.convertTo(gray, CV_8U);
-        }
-        // Create a separable Gaussian kernel for smoothing
-        float weights[GAUSSIAN_SIZE];
-        float weightSum = 0.0f;
-        for (int i = -GAUSSIAN_RADIUS; i <= GAUSSIAN_RADIUS; ++i)
-        {
-            const float value = std::exp(
-                -(static_cast<float>(i * i)) /
-                (2.0f * gaussianSigma * gaussianSigma));
-            weights[i + GAUSSIAN_RADIUS] = value;
-            weightSum += value;
-        }
-        // Normalize the weights to ensure they sum to 1
-        for (float &weight : weights)
-        {
-            weight /= weightSum;
-        }
         // Apply Gaussian smoothing using separable filters
         cv::Mat grayFloat;
         gray.convertTo(grayFloat, CV_32F);
@@ -107,8 +56,10 @@ Snake_CPU::Snake_CPU(double alpha, double beta, double gamma,
                  resampleInterval, resampleSpacing,
                  initialResampleSpacing, gaussianSigma) {}
 
-void Snake_CPU::run(int maxIterations) {
-    if (!canRun(maxIterations, "Snake_CPU"))
+void Snake_CPU::run(int maxIterations, float meanMovementThreshold,
+                    float maxMovementThreshold, int stableChecksRequired) {
+    if (!canRun(maxIterations, "Snake_CPU", meanMovementThreshold,
+                maxMovementThreshold, stableChecksRequired))
     {
         return;
     }
@@ -117,22 +68,27 @@ void Snake_CPU::run(int maxIterations) {
     // Compute the gradient magnitude of the image for external energy
     const int cols = m_image.cols;
     const int rows = m_image.rows;
-    const cv::Mat gradMag = computeGradientMagnitude(
-        m_image, m_gaussianSigma);
+    const cv::Mat gray = convertToGray8(m_image);
+    float gaussianWeights[GAUSSIAN_SIZE];
+    buildGaussianKernel(m_gaussianSigma, gaussianWeights);
+    const cv::Mat gradMag = computeGradientMagnitude(gray, gaussianWeights);
 
     // Convert the initial snake points to floating-point for evolution
-    std::vector<cv::Point2f> pointsIn = toFloatPoints(m_snakePoints);
+    std::vector<cv::Point2f> pointsIn = convertToFloatPoints(m_snakePoints);
     std::vector<cv::Point2f> pointsOut(pointsIn.size());
     const auto contourUpdateStart = std::chrono::high_resolution_clock::now();
     double visualizationTime = 0.0;
+    int stableChecks = 0;
     // Main iterative evolution loop
     for (int iter = 0; iter < maxIterations; ++iter)
     {
+        bool resampled = false;
         if (iter > 0 && iter % m_resampleInterval == 0 &&
             pointsIn.size() > RESAMPLE_POINT_THRESHOLD)
         {
             pointsIn = resampleClosedContour(pointsIn, m_resampleSpacing);
             pointsOut.resize(pointsIn.size());
+            resampled = true;
         }
 
         const int n = static_cast<int>(pointsIn.size());
@@ -151,7 +107,8 @@ void Snake_CPU::run(int maxIterations) {
         centroid.x /= static_cast<float>(n);
         centroid.y /= static_cast<float>(n);
 
-        int pointsMoved = 0;
+        float totalMovement = 0.0f;
+        float maxMovement = 0.0f;
 
         // Iterate over each point in the contour to compute energy and update positions
         for (int i = 0; i < n; ++i)
@@ -252,45 +209,60 @@ void Snake_CPU::run(int maxIterations) {
                         static_cast<float>(candidates[k].y));
                 }
             }
-            // Update the output point and count if it moved significantly
+            // Update the output point and accumulate its displacement.
             pointsOut[i] = bestPoint;
-            if (std::fabs(bestPoint.x - pCurr.x) > GEOMETRY_EPSILON ||
-                std::fabs(bestPoint.y - pCurr.y) > GEOMETRY_EPSILON)
-            {
-                ++pointsMoved;
-            }
+            const int movementX = cvRound(bestPoint.x) - cvRound(pCurr.x);
+            const int movementY = cvRound(bestPoint.y) - cvRound(pCurr.y);
+            const float movement = std::hypot(
+                static_cast<float>(movementX), static_cast<float>(movementY));
+            totalMovement += movement;
+            maxMovement = std::max(maxMovement, movement);
         }
 
         pointsIn.swap(pointsOut);
 
-        // Report progress and check for convergence
+        if (resampled)
+        {
+            stableChecks = 0;
+        }
+
+        const float meanMovement = totalMovement / n;
+        const bool movementStable =
+            meanMovement <= meanMovementThreshold &&
+            maxMovement <= maxMovementThreshold;
+        stableChecks = movementStable ? stableChecks + 1 : 0;
+        const bool converged = stableChecks >= stableChecksRequired;
+
+        // Check convergence each iteration; visualize and report at checkpoints.
         const bool reportIteration =
             ((iter + 1) % m_resampleInterval == 0) ||
             (iter == maxIterations - 1);
-        if (reportIteration)
+        if (reportIteration || converged)
         {
-            // Visualize the current state of the snake and measure visualization time
             const auto visualizationStart =
                 std::chrono::high_resolution_clock::now();
             visualizeProgress(pointsIn, iter + 1);
             visualizationTime += std::chrono::duration<double, std::milli>(
                 std::chrono::high_resolution_clock::now() -
                 visualizationStart).count();
-            if (pointsMoved < std::max(1, n / 50))
-            {
-                std::cout << "Snake converged at iteration " << (iter + 1) << ".\n";
-                break;
-            }
+            std::cout << std::fixed << std::setprecision(4)
+                      << "CPU iteration " << (iter + 1)
+                      << ": mean movement=" << meanMovement
+                      << " px, max movement=" << maxMovement
+                      << " px, stable checks=" << stableChecks << "/"
+                      << stableChecksRequired << ", status="
+                      << (converged ? "converged"
+                                    : movementStable ? "stable" : "moving")
+                      << ".\n";
+        }
+        if (converged)
+        {
+            break;
         }
     }
 
     // Convert the final floating-point contour back to integer pixel coordinates
-    m_snakePoints.clear();
-    m_snakePoints.reserve(pointsIn.size());
-    for (const cv::Point2f &point : pointsIn)
-    {
-        m_snakePoints.emplace_back(cvRound(point.x), cvRound(point.y));
-    }
+    m_snakePoints = convertToIntegerPoints(pointsIn);
     // End timing the evolution phase
     const auto contourUpdateEnd = std::chrono::high_resolution_clock::now();
     const double setupTime = std::chrono::duration<double, std::milli>(

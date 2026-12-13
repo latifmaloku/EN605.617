@@ -14,6 +14,8 @@
 class Snake_GPU : public Snake_Base
 {
 public:
+    using Snake_Base::resampleClosedContour;
+
     /**
      * @brief Constructs a new Snake_GPU with specified energy weights
      * 
@@ -36,18 +38,6 @@ public:
               float resampleSpacing = SnakeConstants::RESAMPLE_SPACING,
               float initialResampleSpacing = SnakeConstants::INITIAL_RESAMPLE_SPACING,
               float gaussianSigma = SnakeConstants::GAUSSIAN_SIGMA);
-
-    /**
-     * @brief Sharpens an image using the module 9 cuFFT frequency filter.
-     *
-     * @param image Input image
-     * @param frequencySigma Frequency range affected by the high-pass filter
-     * @param sharpenStrength Intensity of the sharpening effect
-     * @return Sharpened image in BGR format
-     */
-    static cv::Mat sharpenImageFFT(const cv::Mat &image,
-                                   float frequencySigma,
-                                   float sharpenStrength);
 
     /**
      * @brief Executes the iterative energy minimization loop to deform the contour toward object boundaries

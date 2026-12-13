@@ -9,6 +9,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 /**
@@ -71,6 +72,9 @@ public:
     virtual void initialize(const cv::Mat &image,
                             const std::vector<cv::Point> &initialPoints)
     {
+        m_progressWindowCreated = false;
+        m_progressWindowWasVisible = false;
+        m_progressWindowClosed = false;
         // Store a copy of the image and resample the initial contour points
         m_image = image.clone();
         m_snakePoints = convertToIntegerPoints(resampleClosedContour(
@@ -105,6 +109,61 @@ public:
     std::vector<cv::Point> getPoints() const
     {
         return m_snakePoints;
+    }
+
+    /**
+     * @brief Retrieves the most recent contour-update wall time, excluding visualization.
+     * @return Contour-update time in milliseconds
+     */
+    double getLastContourUpdateTimeMilliseconds() const
+    {
+        return m_lastContourUpdateTimeMilliseconds;
+    }
+
+    bool wasProgressWindowClosed() const
+    {
+        static const std::string windowName = "Active Contour Evolution";
+        if (!m_progressWindowClosed && m_progressWindowWasVisible &&
+            cv::getWindowProperty(windowName, cv::WND_PROP_VISIBLE) <= 0.0)
+        {
+            m_progressWindowClosed = true;
+        }
+        return m_progressWindowClosed;
+    }
+
+    // Prints the shared timing, resampling, convergence, and completion results.
+    static void printRunSummary(const char *implementation,
+                                int resamplingCount,
+                                size_t finalPointCount,
+                                double setupTime,
+                                double contourUpdateTime,
+                                double visualizationTime,
+                                double contourUpdateWallTime,
+                                int convergenceIteration,
+                                int maxIterations)
+    {
+        std::cout << implementation << " periodic resampling operations: "
+                  << resamplingCount << '\n'
+                  << implementation << " final contour points: "
+                  << finalPointCount << '\n';
+        std::cout << implementation << " setup time: " << setupTime << " ms\n";
+        std::cout << implementation << " contour update time: "
+                  << contourUpdateTime << " ms\n";
+        std::cout << implementation << " visualization time: "
+                  << visualizationTime << " ms\n";
+        std::cout << implementation << " active time: "
+                  << setupTime + contourUpdateWallTime << " ms\n";
+        if (convergenceIteration > 0)
+        {
+            std::cout << implementation << " converged at iteration: "
+                      << convergenceIteration << '\n';
+        }
+        else
+        {
+            std::cout << implementation << " did not converge within "
+                      << maxIterations << " iterations.\n";
+        }
+        std::cout << "Finished Active Contour.\n";
     }
 
 protected:
@@ -243,9 +302,29 @@ protected:
      *
      * @param[in] points Current contour points
      * @param iter Current iteration number
+     * @return True while the progress window remains open.
      */
-    void visualizeProgress(const std::vector<cv::Point> &points, int iter) const
+    bool visualizeProgress(const std::vector<cv::Point> &points, int iter) const
     {
+        static const std::string windowName = "Active Contour Evolution";
+        if (m_progressWindowClosed)
+            return false;
+        if (m_progressWindowCreated)
+        {
+            const double windowVisibility =
+                cv::getWindowProperty(windowName, cv::WND_PROP_VISIBLE);
+            if (m_progressWindowWasVisible && windowVisibility <= 0.0)
+            {
+                m_progressWindowClosed = true;
+                return false;
+            }
+        }
+        else
+        {
+            cv::namedWindow(windowName, cv::WINDOW_AUTOSIZE);
+            m_progressWindowCreated = true;
+        }
+
         // Create a copy of the original image to draw on
         cv::Mat display = m_image.clone();
         if (points.size() > 1)
@@ -262,8 +341,26 @@ protected:
         cv::putText(display, "Iteration: " + std::to_string(iter),
                     cv::Point(15, 30), cv::FONT_HERSHEY_SIMPLEX, 0.8,
                     cv::Scalar(255, 255, 0), 2);
-        cv::imshow("Active Contour Evolution", display);
-        cv::waitKey(1);
+        cv::putText(display, "Press Esc to exit", cv::Point(15, 58),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.6,
+                    cv::Scalar(0, 255, 255), 2);
+        cv::imshow(windowName, display);
+        const int key = cv::waitKey(1);
+        if (key == 27)
+        {
+            m_progressWindowClosed = true;
+            return false;
+        }
+        const double windowVisibility =
+            cv::getWindowProperty(windowName, cv::WND_PROP_VISIBLE);
+        m_progressWindowWasVisible =
+            m_progressWindowWasVisible || windowVisibility > 0.0;
+        if (m_progressWindowWasVisible && windowVisibility <= 0.0)
+        {
+            m_progressWindowClosed = true;
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -271,10 +368,11 @@ protected:
      *
      * @param[in] points Current floating-point contour points
      * @param iter Current iteration number
+     * @return True while the progress window remains open.
      */
-    void visualizeProgress(const std::vector<cv::Point2f> &points, int iter) const
+    bool visualizeProgress(const std::vector<cv::Point2f> &points, int iter) const
     {
-        visualizeProgress(convertToIntegerPoints(points), iter);
+        return visualizeProgress(convertToIntegerPoints(points), iter);
     }
 
 
@@ -362,6 +460,10 @@ protected:
     float m_resampleSpacing;
     float m_initialResampleSpacing;
     float m_gaussianSigma;
+    double m_lastContourUpdateTimeMilliseconds = 0.0;
     cv::Mat m_image;
     std::vector<cv::Point> m_snakePoints;
+    mutable bool m_progressWindowCreated = false;
+    mutable bool m_progressWindowWasVisible = false;
+    mutable bool m_progressWindowClosed = false;
 };

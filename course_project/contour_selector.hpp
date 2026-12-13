@@ -27,14 +27,14 @@ public:
      * Controls:
      * - **Left Click**: Add a point
      * - **'c' / 'C'**: Connect the first and last points
-     * - **Run Snake button**: Confirm points, apply the displayed parameters, and run.
-     * - **Enter**: Keyboard shortcut to run with the selected points and parameters.
+     * - **Run Snake button**: Confirm points and run.
+     * - **Enter**: Keyboard shortcut to run with the selected points and settings.
      * - **Esc**: Cancel selection and close the window.
      * 
      * @param[in]  image     Source image to display and annotate.
      * @param[in,out] outPoints Empty to select a new contour, or the starting
      *                          contour to reuse for another run.
-     * @param[in,out] options Snake parameters shown and adjustable in the window.
+     * @param[in,out] options Snake parameters adjustable using the trackbars.
      * 
      * @return true  If user confirmed a valid contour.
      * @return false If user exited via the Escape key.
@@ -49,7 +49,6 @@ private:
     std::vector<cv::Point> m_controlPoints;// vector of control points
     bool m_isClosed = false;               // flag indicating whether the contour loop is closed
     bool m_runRequested = false;
-    SnakeOptions* m_options = nullptr;
 
     /**
      * @brief Render the display with current control points and connecting edges.

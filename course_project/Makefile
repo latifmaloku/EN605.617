@@ -23,7 +23,7 @@ snake_app: $(CPU_OBJECTS)
 	$(CXX) $(STD) $^ -o $@ $(OPENCV_LIBS)
 
 snake_app_gpu: $(GPU_OBJECTS)
-	$(NVCC) $(NVCCFLAGS) $^ -o $@ $(OPENCV_LIBS) -lcudart -lcufft
+	$(NVCC) $(NVCCFLAGS) $^ -o $@ $(OPENCV_LIBS) -lcudart
 
 main_cpu.o: main.cpp snake_base.hpp snake_constants.hpp snake_options.hpp snake_CPU.hpp contour_selector.hpp
 	$(CXX) $(CXXFLAGS) -DNO_GPU -c $< -o $@
@@ -37,7 +37,7 @@ contour_selector.o: contour_selector.cpp contour_selector.hpp snake_options.hpp 
 snake_CPU.o: snake_CPU.cpp snake_CPU.hpp snake_base.hpp snake_constants.hpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-snake_GPU.o: snake_GPU.cu snake_GPU.hpp snake_base.hpp snake_constants.hpp fft_sharpening.cuh
+snake_GPU.o: snake_GPU.cu snake_GPU.hpp snake_base.hpp snake_constants.hpp
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 clean:

@@ -2,8 +2,6 @@
 #include <iostream>
 #include "snake_constants.hpp"
 #include <algorithm>
-#include <iomanip>
-#include <sstream>
 //
 ContourSelector::ContourSelector(const std::string& windowName) 
     : m_windowName(windowName) {}
@@ -37,38 +35,19 @@ void ContourSelector::redrawCanvas()
         contourImage.type(), cv::Scalar::all(32));
     contourImage.copyTo(m_displayImage(
         cv::Rect(0, 0, contourImage.cols, contourImage.rows)));
-    if (m_options)
+    cv::putText(m_displayImage, "Press Esc to exit", cv::Point(12, 28),
+                cv::FONT_HERSHEY_SIMPLEX, 0.6,
+                cv::Scalar(0, 255, 255), 2);
+    if (m_controlPoints.empty())
     {
-        std::ostringstream settings;
-        settings << std::fixed << std::setprecision(2)
-                 << "Alpha: " << m_options->alpha
-                 << "  Beta: " << m_options->beta
-                 << "  Gamma: " << m_options->gamma
-                 << "  Balloon: " << m_options->balloonWeight
-                 << "  Radius: " << m_options->windowRadius
-                 << "  Iterations: " << m_options->maxIterations;
-        cv::putText(m_displayImage, settings.str(), cv::Point(12, 28),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.6,
-                    cv::Scalar(0, 255, 255), 2);
-        std::ostringstream spacing;
-        spacing << std::fixed << std::setprecision(1)
-                << "Initial spacing: "
-                << m_options->initialResampleSpacing << " px";
-        cv::putText(m_displayImage, spacing.str(), cv::Point(12, 54),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.6,
-                    cv::Scalar(0, 255, 255), 2);
-        std::ostringstream convergence;
-        convergence << std::fixed << std::setprecision(3)
-                    << "Convergence mean: "
-                    << m_options->convergenceMeanMovementThreshold
-                    << " px, max: "
-                    << m_options->convergenceMaxMovementThreshold
-                    << " px, stable checks: "
-                    << m_options->convergenceStableChecks;
-        cv::putText(m_displayImage, convergence.str(), cv::Point(12, 80),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.6,
+        cv::putText(m_displayImage,
+                    "Select at least 3 points around object",
+                    cv::Point(12, 54), cv::FONT_HERSHEY_SIMPLEX, 0.6,
                     cv::Scalar(0, 255, 255), 2);
     }
+    cv::putText(m_displayImage, "Press 'c' to close contour",
+                cv::Point(12, 80), cv::FONT_HERSHEY_SIMPLEX, 0.6,
+                cv::Scalar(0, 255, 255), 2);
 
     const cv::Scalar buttonColor =
         m_controlPoints.size() >= SnakeConstants::MIN_CONTOUR_POINTS
@@ -119,7 +98,6 @@ bool ContourSelector::selectPoints(const cv::Mat& image,
     m_controlPoints = outPoints;
     m_isClosed = !m_controlPoints.empty();
     m_runRequested = false;
-    m_options = &options;
 
     int alphaPosition = std::clamp(cvRound(options.alpha * 100.0), 0, 1000);
     int betaPosition = std::clamp(cvRound(options.beta * 100.0), 0, 1000);
@@ -261,7 +239,6 @@ bool ContourSelector::selectPoints(const cv::Mat& image,
         if (key == 27)
         { // ESC
             cv::destroyWindow(m_windowName);
-            m_options = nullptr;
             return false;
         } 
         else if (key == 'c' || key == 'C')
@@ -293,7 +270,6 @@ bool ContourSelector::selectPoints(const cv::Mat& image,
                 redrawCanvas();
                 outPoints = m_controlPoints;
                 cv::destroyWindow(m_windowName);
-                m_options = nullptr;
                 return true;
             }
         }

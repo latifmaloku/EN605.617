@@ -1,11 +1,9 @@
 # assignment_config.yaml
 
-folder: module12
+folder: course_project
 
 build:
-  - []
+  {}
 
 run:
-  - [262144, 256, 1024, 1024]
-  - [524288, 256, 2048, 1024]
-  - [262144, 256, 1024, 1024]
+  - ["--image", "data/Lena.bmp", "--mode", "both"]
